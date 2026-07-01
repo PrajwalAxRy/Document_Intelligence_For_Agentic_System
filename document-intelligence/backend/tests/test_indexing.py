@@ -1,0 +1,194 @@
+"""Tests for Milestone 3.1 — embedding pipeline and Qdrant index management.
+
+Integration tests that require a live Qdrant instance are skipped unless
+the environment variable RUN_INTEGRATION=1 is set.
+"""
+
+from __future__ import annotations
+
+import os
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from app.indexing.pipeline import embed_texts, _embed_with_retry
+from app.models.chunks import Chunk, ChunkMetadata, ChunkType
+
+
+# ── Fixtures ──────────────────────────────────────────────────────────────────
+
+def _make_chunk(chunk_id: str = "c1", text: str = "sample text", page: int = 1) -> Chunk:
+    meta = ChunkMetadata(
+        doc_id="doc-001",
+        doc_version="v1",
+        parser="mistral",
+        page_start=page,
+        page_end=page,
+        content_type=ChunkType.text,
+    )
+    return Chunk(chunk_id=chunk_id, text=text, metadata=meta)
+
+
+# ── embed_texts tests ─────────────────────────────────────────────────────────
+
+def test_embed_texts_batches_correctly() -> None:
+    """embed_texts should call embed() in batches and return one vec per text."""
+    fake_vec = [0.1, 0.2, 0.3]
+    texts = [f"text {i}" for i in range(10)]
+
+    # Side effect returns the correct number of vecs for each batch
+    def _embed_side_effect(batch: list[str], **kwargs: object) -> list[list[float]]:
+        return [fake_vec] * len(batch)
+
+    with patch("app.indexing.pipeline.embed", side_effect=_embed_side_effect) as mock_embed:
+        results = embed_texts(texts, batch_size=3)
+
+    # 10 texts with batch_size=3 → 4 batches (3+3+3+1)
+    assert mock_embed.call_count == 4
+    assert len(results) == 10
+    assert results[0] == fake_vec
+
+
+def test_embed_texts_empty_input() -> None:
+    with patch("app.indexing.pipeline.embed", return_value=[]) as mock_embed:
+        results = embed_texts([])
+    assert results == []
+    mock_embed.assert_not_called()
+
+
+def test_embed_retry_succeeds_after_failure() -> None:
+    """_embed_with_retry should retry on failure and succeed on the second attempt."""
+    fake_vec = [0.5, 0.6]
+    call_count = 0
+
+    def flaky_embed(texts: list[str], **kwargs: object) -> list[list[float]]:
+        nonlocal call_count
+        call_count += 1
+        if call_count < 2:
+            raise RuntimeError("temporary error")
+        return [fake_vec] * len(texts)
+
+    with patch("app.indexing.pipeline.embed", side_effect=flaky_embed):
+        with patch("app.indexing.pipeline.time.sleep"):  # don't actually sleep
+            result = _embed_with_retry(["hello"], model=None)
+
+    assert result == [fake_vec]
+    assert call_count == 2
+
+
+def test_embed_retry_raises_after_max_retries() -> None:
+    """_embed_with_retry should raise RuntimeError after all retries are exhausted."""
+    with patch("app.indexing.pipeline.embed", side_effect=RuntimeError("always fails")):
+        with patch("app.indexing.pipeline.time.sleep"):
+            with pytest.raises(RuntimeError, match="Embedding failed after"):
+                _embed_with_retry(["hello"], model=None)
+
+
+# ── Qdrant unit tests (mocked) ────────────────────────────────────────────────
+
+def test_ensure_collection_creates_if_missing() -> None:
+    from app.indexing.qdrant import ensure_collection
+
+    mock_client = MagicMock()
+    mock_client.get_collections.return_value = MagicMock(collections=[])
+
+    ensure_collection(mock_client, "test_col", vector_dim=3072)
+
+    mock_client.create_collection.assert_called_once()
+
+
+def test_ensure_collection_skips_if_exists() -> None:
+    from app.indexing.qdrant import ensure_collection
+
+    existing = MagicMock()
+    existing.name = "test_col"
+    mock_client = MagicMock()
+    mock_client.get_collections.return_value = MagicMock(collections=[existing])
+
+    ensure_collection(mock_client, "test_col", vector_dim=3072)
+
+    mock_client.create_collection.assert_not_called()
+
+
+def test_index_chunks_idempotent() -> None:
+    """index_chunks should skip upsert when the doc_version is already fully indexed."""
+    from app.indexing.qdrant import index_chunks
+
+    chunks = [_make_chunk("c1"), _make_chunk("c2")]
+
+    with (
+        patch("app.indexing.qdrant.get_client") as mock_get_client,
+        patch("app.indexing.qdrant.embed_chunks", return_value=[[0.1]] * 2),
+    ):
+        mock_client = MagicMock()
+        mock_get_client.return_value = mock_client
+        mock_client.get_collections.return_value = MagicMock(collections=[])
+        # Pretend count matches — should skip upsert
+        mock_client.count.return_value = MagicMock(count=2)
+
+        result = index_chunks(chunks)
+
+    assert result == 2
+    mock_client.upsert.assert_not_called()
+
+
+def test_index_chunks_upserts_when_empty() -> None:
+    """index_chunks should upsert when count is below chunk count."""
+    from app.indexing.qdrant import index_chunks
+
+    chunks = [_make_chunk("c1"), _make_chunk("c2")]
+
+    with (
+        patch("app.indexing.qdrant.get_client") as mock_get_client,
+        patch("app.indexing.qdrant.embed_chunks", return_value=[[0.1, 0.2]] * 2),
+        patch("app.core.config.get_settings") as mock_settings,
+    ):
+        mock_cfg = MagicMock()
+        mock_cfg.qdrant_collection = "rhp_chunks"
+        mock_cfg.qdrant_api_key = ""
+        mock_settings.return_value = mock_cfg
+
+        mock_client = MagicMock()
+        mock_get_client.return_value = mock_client
+        mock_client.get_collections.return_value = MagicMock(collections=[])
+        mock_client.count.return_value = MagicMock(count=0)
+
+        result = index_chunks(chunks, settings=mock_cfg)
+
+    assert result == 2
+    mock_client.upsert.assert_called()
+
+
+# ── Integration test (requires live Qdrant) ───────────────────────────────────
+
+@pytest.mark.skipif(
+    not os.environ.get("RUN_INTEGRATION"),
+    reason="Requires live Qdrant — set RUN_INTEGRATION=1",
+)
+def test_index_and_count_integration() -> None:
+    """End-to-end: index a chunk, count it, then delete it."""
+    from app.indexing.qdrant import (
+        count_by_doc_version,
+        delete_by_doc_version,
+        ensure_collection,
+        get_client,
+        index_chunks,
+    )
+    from app.core.config import get_settings
+
+    cfg = get_settings()
+    client = get_client(cfg)
+    col = "test_phase3_integration"
+    doc_v = "test-v99"
+
+    ensure_collection(client, col, vector_dim=3072)
+    chunk = _make_chunk()
+    chunk.metadata.doc_version = doc_v  # type: ignore[misc]
+
+    index_chunks([chunk], settings=cfg)
+    count = count_by_doc_version(client, col, doc_v)
+    assert count == 1
+
+    delete_by_doc_version(client, col, doc_v)
+    count_after = count_by_doc_version(client, col, doc_v)
+    assert count_after == 0
