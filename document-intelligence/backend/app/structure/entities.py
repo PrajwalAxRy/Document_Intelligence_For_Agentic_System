@@ -122,8 +122,10 @@ def extract_entities(
     name_index: dict[str, str] = {}
 
     section_nodes = [
-        n for n in tree.nodes.values()
-        if n.node_type in (NodeType.chapter, NodeType.section, NodeType.subsection, NodeType.paragraph)
+        n
+        for n in tree.nodes.values()
+        if n.node_type
+        in (NodeType.chapter, NodeType.section, NodeType.subsection, NodeType.paragraph)
         and n.text
         and len(n.text) >= min_text_length
     ]

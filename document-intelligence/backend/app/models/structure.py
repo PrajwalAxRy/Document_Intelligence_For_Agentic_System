@@ -19,7 +19,7 @@ class NodeType(StrEnum):
 
 
 class RefEdgeType(StrEnum):
-    references = "references"   # "See Note 24"
+    references = "references"  # "See Note 24"
     continued_on = "continued_on"
     belongs_to = "belongs_to"
     cites = "cites"

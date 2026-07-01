@@ -6,14 +6,13 @@ import os
 from unittest.mock import MagicMock, patch
 
 import pytest
-
 from app.indexing.bm25 import BM25Index, _tokenize
 from app.models.chunks import Chunk, ChunkMetadata, ChunkType
 from app.models.retrieval import SearchResult
 from app.retrieval.sparse import bm25_search, build_bm25_index
 
-
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
 
 def _chunk(chunk_id: str, text: str, page: int = 1) -> Chunk:
     meta = ChunkMetadata(
@@ -29,6 +28,7 @@ def _chunk(chunk_id: str, text: str, page: int = 1) -> Chunk:
 
 # ── BM25 tokenizer ────────────────────────────────────────────────────────────
 
+
 def test_tokenize_lowercases() -> None:
     assert _tokenize("Risk Factors") == ["risk", "factors"]
 
@@ -40,6 +40,7 @@ def test_tokenize_keeps_numbers_and_symbols() -> None:
 
 
 # ── BM25Index unit tests ──────────────────────────────────────────────────────
+
 
 def _small_index() -> tuple[BM25Index, list[str]]:
     corpus = [
@@ -115,6 +116,7 @@ def test_bm25_serialization_roundtrip() -> None:
 
 # ── build_bm25_index + bm25_search ───────────────────────────────────────────
 
+
 def test_build_bm25_index_from_chunks() -> None:
     chunks = [
         _chunk("c1", "interest rate risk factors"),
@@ -168,6 +170,7 @@ def test_bm25_search_provenance_present() -> None:
 
 # ── Dense search unit tests (mocked Qdrant) ───────────────────────────────────
 
+
 def test_dense_search_returns_search_results() -> None:
     from app.retrieval.dense import dense_search
 
@@ -189,7 +192,7 @@ def test_dense_search_returns_search_results() -> None:
     }
 
     mock_client = MagicMock()
-    mock_client.search.return_value = [mock_hit]
+    mock_client.query_points.return_value.points = [mock_hit]
 
     with patch("app.retrieval.dense.embed", return_value=[[0.1, 0.2, 0.3]]):
         results = dense_search("interest rate", "v1", top_k=5, client=mock_client)
@@ -205,17 +208,18 @@ def test_dense_search_filters_by_doc_version() -> None:
     from app.retrieval.dense import dense_search
 
     mock_client = MagicMock()
-    mock_client.search.return_value = []
+    mock_client.query_points.return_value.points = []
 
     with patch("app.retrieval.dense.embed", return_value=[[0.1]]):
-        results = dense_search("query", "v2", client=mock_client)
+        dense_search("query", "v2", client=mock_client)
 
     # Verify a filter was passed (not just searching all docs)
-    call_kwargs = mock_client.search.call_args.kwargs
-    assert call_kwargs.get("query_filter") is not None or mock_client.search.call_args.args
+    call_kwargs = mock_client.query_points.call_args.kwargs
+    assert call_kwargs.get("query_filter") is not None or mock_client.query_points.call_args.args
 
 
 # ── Integration test (requires live Qdrant + OpenAI key) ─────────────────────
+
 
 @pytest.mark.skipif(
     not os.environ.get("RUN_INTEGRATION"),

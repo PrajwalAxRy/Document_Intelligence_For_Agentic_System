@@ -46,7 +46,13 @@ def _simple_doc() -> ParsedDocument:
         blocks=[
             _block("b1", 1, "Risk Factors", ContentType.heading, HeadingLevel.h1, 0),
             _block("b2", 1, "Market Risk", ContentType.heading, HeadingLevel.h2, 1),
-            _block("b3", 1, "Rising interest rates may affect the company. See Note 1.", ContentType.paragraph, reading_order=2),
+            _block(
+                "b3",
+                1,
+                "Rising interest rates may affect the company. See Note 1.",
+                ContentType.paragraph,
+                reading_order=2,
+            ),
         ],
         tables=[],
     )
@@ -55,8 +61,17 @@ def _simple_doc() -> ParsedDocument:
         blocks=[
             _block("b4", 2, "Financials", ContentType.heading, HeadingLevel.h1, 0),
             _block("b5", 2, "Income Statement", ContentType.heading, HeadingLevel.h2, 1),
-            _block("b6", 2, "Revenue for FY24 is ₹1,200 crore.", ContentType.paragraph, reading_order=2),
-            _block("b7", 2, "Note 1 – Interest rate risk details.", ContentType.footnote, reading_order=3, footnote_id="1"),
+            _block(
+                "b6", 2, "Revenue for FY24 is ₹1,200 crore.", ContentType.paragraph, reading_order=2
+            ),
+            _block(
+                "b7",
+                2,
+                "Note 1 – Interest rate risk details.",
+                ContentType.footnote,
+                reading_order=3,
+                footnote_id="1",
+            ),
             _block("b8", 2, "TABLE_INCOME", ContentType.table, reading_order=4, table_id="tbl-001"),
         ],
         tables=[
@@ -112,9 +127,7 @@ def test_tree_section_under_chapter() -> None:
     doc = _simple_doc()
     tree = build_tree(doc)
     # Find the "Risk Factors" chapter
-    risk_chapter = next(
-        (n for n in tree.nodes.values() if n.title == "Risk Factors"), None
-    )
+    risk_chapter = next((n for n in tree.nodes.values() if n.title == "Risk Factors"), None)
     assert risk_chapter is not None
     children = tree.children(risk_chapter.node_id)
     section_titles = {c.title for c in children if c.node_type == NodeType.section}
@@ -133,7 +146,9 @@ def test_reference_edge_emitted_for_see_note() -> None:
     doc = _simple_doc()
     tree = build_tree(doc)
     # At least one edge with type=references or cites should exist
-    ref_edges = [e for e in tree.edges if e.edge_type in (RefEdgeType.references, RefEdgeType.cites)]
+    ref_edges = [
+        e for e in tree.edges if e.edge_type in (RefEdgeType.references, RefEdgeType.cites)
+    ]
     assert len(ref_edges) > 0
 
 
@@ -146,9 +161,9 @@ def test_see_note_edge_resolves_to_footnote_node() -> None:
     footnote_id = footnote_nodes[0].node_id
 
     resolved_edges = [
-        e for e in tree.edges
-        if e.target_id == footnote_id
-        and e.edge_type in (RefEdgeType.references, RefEdgeType.cites)
+        e
+        for e in tree.edges
+        if e.target_id == footnote_id and e.edge_type in (RefEdgeType.references, RefEdgeType.cites)
     ]
     assert len(resolved_edges) >= 1, "Edge from 'See Note 1' should resolve to footnote node"
 
@@ -165,9 +180,7 @@ def test_ancestors_path() -> None:
     doc = _simple_doc()
     tree = build_tree(doc)
     # A paragraph under "Market Risk" > "Risk Factors" > document should have ancestors
-    market_risk = next(
-        (n for n in tree.nodes.values() if n.title == "Market Risk"), None
-    )
+    market_risk = next((n for n in tree.nodes.values() if n.title == "Market Risk"), None)
     assert market_risk is not None
     ancestors = tree.ancestors(market_risk.node_id)
     ancestor_types = {a.node_type for a in ancestors}

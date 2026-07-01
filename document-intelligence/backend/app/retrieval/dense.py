@@ -32,15 +32,16 @@ def dense_search(
 
     query_vec = embed([query], settings=cfg)[0]
 
-    hits = qdrant.search(
+    response = qdrant.query_points(
         collection_name=cfg.qdrant_collection,
-        query_vector=query_vec,
+        query=query_vec,
         query_filter=Filter(
             must=[FieldCondition(key="doc_version", match=MatchValue(value=doc_version))]
         ),
         limit=top_k,
         with_payload=True,
     )
+    hits = response.points
 
     results: list[SearchResult] = []
     for rank, hit in enumerate(hits, start=1):

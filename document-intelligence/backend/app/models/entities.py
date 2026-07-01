@@ -82,6 +82,5 @@ class EntityStore(BaseModel):
 
     def relationships_for(self, entity_id: str) -> list[Relationship]:
         return [
-            r for r in self.relationships
-            if r.subject_id == entity_id or r.object_id == entity_id
+            r for r in self.relationships if r.subject_id == entity_id or r.object_id == entity_id
         ]

@@ -62,9 +62,21 @@ def _sample_doc() -> ParsedDocument:
         blocks=[
             _block("b1", 1, "Risk Factors", ContentType.heading, HeadingLevel.h1, 0),
             _block("b2", 1, "Market Risk", ContentType.heading, HeadingLevel.h2, 1),
-            _block("b3", 1, "Rising interest rates could materially affect the company.", ContentType.paragraph, reading_order=2),
+            _block(
+                "b3",
+                1,
+                "Rising interest rates could materially affect the company.",
+                ContentType.paragraph,
+                reading_order=2,
+            ),
             _block("b4", 1, "Liquidity Risk", ContentType.heading, HeadingLevel.h2, 3),
-            _block("b5", 1, "Insufficient liquidity may impair operations.", ContentType.paragraph, reading_order=4),
+            _block(
+                "b5",
+                1,
+                "Insufficient liquidity may impair operations.",
+                ContentType.paragraph,
+                reading_order=4,
+            ),
         ],
     )
     p2 = ParsedPage(
@@ -72,7 +84,14 @@ def _sample_doc() -> ParsedDocument:
         blocks=[
             _block("b6", 2, "Financial Statements", ContentType.heading, HeadingLevel.h1, 0),
             _block("b7", 2, "TABLE_INCOME", ContentType.table, reading_order=1, table_id="tbl-001"),
-            _block("b8", 2, "1 – Audit observations are provided above.", ContentType.footnote, reading_order=2, footnote_id="1"),
+            _block(
+                "b8",
+                2,
+                "1 – Audit observations are provided above.",
+                ContentType.footnote,
+                reading_order=2,
+                footnote_id="1",
+            ),
         ],
         tables=[table],
     )

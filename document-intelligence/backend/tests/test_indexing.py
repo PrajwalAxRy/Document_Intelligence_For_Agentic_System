@@ -10,12 +10,11 @@ import os
 from unittest.mock import MagicMock, patch
 
 import pytest
-
-from app.indexing.pipeline import embed_texts, _embed_with_retry
+from app.indexing.pipeline import _embed_with_retry, embed_texts
 from app.models.chunks import Chunk, ChunkMetadata, ChunkType
 
-
 # ── Fixtures ──────────────────────────────────────────────────────────────────
+
 
 def _make_chunk(chunk_id: str = "c1", text: str = "sample text", page: int = 1) -> Chunk:
     meta = ChunkMetadata(
@@ -30,6 +29,7 @@ def _make_chunk(chunk_id: str = "c1", text: str = "sample text", page: int = 1) 
 
 
 # ── embed_texts tests ─────────────────────────────────────────────────────────
+
 
 def test_embed_texts_batches_correctly() -> None:
     """embed_texts should call embed() in batches and return one vec per text."""
@@ -68,9 +68,11 @@ def test_embed_retry_succeeds_after_failure() -> None:
             raise RuntimeError("temporary error")
         return [fake_vec] * len(texts)
 
-    with patch("app.indexing.pipeline.embed", side_effect=flaky_embed):
-        with patch("app.indexing.pipeline.time.sleep"):  # don't actually sleep
-            result = _embed_with_retry(["hello"], model=None)
+    with (
+        patch("app.indexing.pipeline.embed", side_effect=flaky_embed),
+        patch("app.indexing.pipeline.time.sleep"),  # don't actually sleep
+    ):
+        result = _embed_with_retry(["hello"], model=None)
 
     assert result == [fake_vec]
     assert call_count == 2
@@ -78,13 +80,16 @@ def test_embed_retry_succeeds_after_failure() -> None:
 
 def test_embed_retry_raises_after_max_retries() -> None:
     """_embed_with_retry should raise RuntimeError after all retries are exhausted."""
-    with patch("app.indexing.pipeline.embed", side_effect=RuntimeError("always fails")):
-        with patch("app.indexing.pipeline.time.sleep"):
-            with pytest.raises(RuntimeError, match="Embedding failed after"):
-                _embed_with_retry(["hello"], model=None)
+    with (
+        patch("app.indexing.pipeline.embed", side_effect=RuntimeError("always fails")),
+        patch("app.indexing.pipeline.time.sleep"),
+        pytest.raises(RuntimeError, match="Embedding failed after"),
+    ):
+        _embed_with_retry(["hello"], model=None)
 
 
 # ── Qdrant unit tests (mocked) ────────────────────────────────────────────────
+
 
 def test_ensure_collection_creates_if_missing() -> None:
     from app.indexing.qdrant import ensure_collection
@@ -161,12 +166,14 @@ def test_index_chunks_upserts_when_empty() -> None:
 
 # ── Integration test (requires live Qdrant) ───────────────────────────────────
 
+
 @pytest.mark.skipif(
     not os.environ.get("RUN_INTEGRATION"),
     reason="Requires live Qdrant — set RUN_INTEGRATION=1",
 )
 def test_index_and_count_integration() -> None:
     """End-to-end: index a chunk, count it, then delete it."""
+    from app.core.config import get_settings
     from app.indexing.qdrant import (
         count_by_doc_version,
         delete_by_doc_version,
@@ -174,7 +181,6 @@ def test_index_and_count_integration() -> None:
         get_client,
         index_chunks,
     )
-    from app.core.config import get_settings
 
     cfg = get_settings()
     client = get_client(cfg)

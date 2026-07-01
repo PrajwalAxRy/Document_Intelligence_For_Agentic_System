@@ -1,10 +1,13 @@
 name: CI
 
+# NOTE: The active CI workflow lives at the repository root (.github/workflows/ci.yml).
+# This copy is kept for reference alongside the project subtree; GitHub Actions only
+# executes workflows found at the repo root, so this file does not run on its own.
 on:
   push:
-    branches: ["main", "develop"]
+    branches: ["master", "main", "develop"]
   pull_request:
-    branches: ["main"]
+    branches: ["master", "main"]
 
 jobs:
   lint-and-test:

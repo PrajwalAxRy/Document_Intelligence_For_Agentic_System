@@ -45,9 +45,7 @@ def _entity_names_for_node(
 
 
 def _ref_anchor_texts(tree: DocumentTree, node_id: str) -> list[str]:
-    return [
-        e.anchor_text for e in tree.outgoing_edges(node_id) if e.anchor_text
-    ]
+    return [e.anchor_text for e in tree.outgoing_edges(node_id) if e.anchor_text]
 
 
 def _table_map(doc: ParsedDocument) -> dict[str, ParsedTable]:
@@ -169,9 +167,7 @@ def _split_text(
     overlap_chars: int,
 ) -> list[Chunk]:
     chunks: list[Chunk] = []
-    content_type = (
-        ChunkType.footnote if node.node_type == NodeType.footnote else ChunkType.text
-    )
+    content_type = ChunkType.footnote if node.node_type == NodeType.footnote else ChunkType.text
     start = 0
     while start < len(text):
         end = min(start + max_chunk_chars, len(text))

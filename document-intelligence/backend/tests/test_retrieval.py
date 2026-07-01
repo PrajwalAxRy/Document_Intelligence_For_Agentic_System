@@ -5,8 +5,6 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import pytest
-
-from app.indexing.bm25 import BM25Index
 from app.models.chunks import Chunk, ChunkMetadata, ChunkType
 from app.models.retrieval import SearchResult
 from app.retrieval.expansion import assert_hyde_off, expand_results
@@ -14,8 +12,8 @@ from app.retrieval.reranker import CohereReranker, Reranker
 from app.retrieval.rrf import rrf_fuse
 from app.retrieval.sparse import build_bm25_index
 
-
 # ── Fixtures ──────────────────────────────────────────────────────────────────
+
 
 def _chunk(
     chunk_id: str,
@@ -57,6 +55,7 @@ def _sample_chunks() -> list[Chunk]:
 
 
 # ── RRF fusion tests ──────────────────────────────────────────────────────────
+
 
 def test_rrf_fuse_combines_two_lists() -> None:
     chunks = _sample_chunks()
@@ -116,6 +115,7 @@ def test_rrf_fuse_double_appearance_boosts_score() -> None:
 
 
 # ── retrieve() integration (BM25 only, Qdrant mocked) ────────────────────────
+
 
 def test_retrieve_returns_results() -> None:
     from app.retrieval.retriever import retrieve
@@ -239,6 +239,7 @@ def test_retrieve_provenance_present() -> None:
 
 # ── Reranker tests ────────────────────────────────────────────────────────────
 
+
 def test_cohere_reranker_protocol() -> None:
     """CohereReranker must satisfy the Reranker protocol."""
     assert isinstance(CohereReranker.__new__(CohereReranker), Reranker)
@@ -282,11 +283,13 @@ def test_cohere_reranker_empty_input() -> None:
 
 # ── Expansion tests ───────────────────────────────────────────────────────────
 
+
 def test_expand_table_chunk_added() -> None:
     """A text chunk referencing table_id should pull in the full table chunk."""
     text_chunk = _chunk("c1", "see table below", table_id="tbl-001")
-    table_chunk = _chunk("c_tbl", "Revenue | PAT\n1000 | 120", table_id="tbl-001",
-                         content_type=ChunkType.table)
+    table_chunk = _chunk(
+        "c_tbl", "Revenue | PAT\n1000 | 120", table_id="tbl-001", content_type=ChunkType.table
+    )
     chunk_map = {"c1": text_chunk, "c_tbl": table_chunk}
     results = [_result(text_chunk, 0.9)]
 

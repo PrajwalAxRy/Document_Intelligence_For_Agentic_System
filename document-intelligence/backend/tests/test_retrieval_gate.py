@@ -16,14 +16,11 @@ from __future__ import annotations
 from unittest.mock import patch
 
 import pytest
-
-from app.indexing.bm25 import BM25Index
 from app.models.chunks import Chunk, ChunkMetadata, ChunkType
 from app.models.retrieval import SearchResult
 from app.retrieval.expansion import assert_hyde_off
 from app.retrieval.rrf import rrf_fuse
 from app.retrieval.sparse import bm25_search, build_bm25_index
-
 
 # ── Synthetic corpus (mirrors realistic RHP content) ─────────────────────────
 
@@ -57,6 +54,7 @@ def _make_chunks() -> list[Chunk]:
 
 
 # ── Gate 1: BM25 exact-token retrieval ───────────────────────────────────────
+
 
 class TestBM25Gate:
     def setup_method(self) -> None:
@@ -96,6 +94,7 @@ class TestBM25Gate:
 
 
 # ── Gate 2: Hybrid retrieval never loses provenance ───────────────────────────
+
 
 class TestHybridGate:
     def setup_method(self) -> None:
@@ -141,7 +140,9 @@ class TestHybridGate:
         fused = rrf_fuse([dense_list, bm25_results], top_k=5)
         ids = [r.chunk_id for r in fused]
         promoter_rank = ids.index(shared_chunk.chunk_id) if shared_chunk.chunk_id in ids else 999
-        auditor_rank = ids.index(only_dense_chunk.chunk_id) if only_dense_chunk.chunk_id in ids else 999
+        auditor_rank = (
+            ids.index(only_dense_chunk.chunk_id) if only_dense_chunk.chunk_id in ids else 999
+        )
         assert promoter_rank < auditor_rank, (
             f"Shared chunk (promoter) should outrank dense-only chunk (auditor), "
             f"got ranks {promoter_rank} vs {auditor_rank}"
@@ -149,6 +150,7 @@ class TestHybridGate:
 
 
 # ── Gate 3: Config safety ──────────────────────────────────────────────────────
+
 
 class TestConfigGate:
     def test_hyde_off_by_default(self) -> None:

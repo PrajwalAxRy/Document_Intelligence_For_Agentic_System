@@ -27,7 +27,7 @@ class BM25Index:
         self.k1 = k1
         self.b = b
         self.chunk_ids: list[str] = []
-        self.doc_freqs: dict[str, int] = {}   # term → # of docs containing it
+        self.doc_freqs: dict[str, int] = {}  # term → # of docs containing it
         self.tf: list[dict[str, float]] = []  # per-doc raw term frequencies
         self.doc_lengths: list[int] = []
         self.avgdl: float = 0.0
@@ -123,5 +123,5 @@ class BM25Index:
         idx.tf = d["tf"]  # type: ignore[assignment]
         idx.doc_lengths = d["doc_lengths"]  # type: ignore[assignment]
         idx.avgdl = float(d["avgdl"])  # type: ignore[arg-type]
-        idx.N = int(d["N"])  # type: ignore[arg-type]
+        idx.N = int(d["N"])  # type: ignore[call-overload]
         return idx

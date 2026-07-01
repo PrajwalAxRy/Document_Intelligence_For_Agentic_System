@@ -148,7 +148,9 @@ def _parse_summary_response(raw: str) -> tuple[str, list[CitedClaim]]:
 
 
 def _chunks_for_node(node_id: str, chunks: list[Chunk]) -> list[Chunk]:
-    return [c for c in chunks if c.metadata.node_id == node_id or c.metadata.parent_node_id == node_id]
+    return [
+        c for c in chunks if c.metadata.node_id == node_id or c.metadata.parent_node_id == node_id
+    ]
 
 
 def _chunks_for_subtree(
@@ -250,9 +252,7 @@ def _compose_chapter(
     if not child_sums:
         return None
 
-    sub_text = "\n\n".join(
-        f"[{s.title or s.node_id}]\n{s.text}" for s in child_sums
-    )
+    sub_text = "\n\n".join(f"[{s.title or s.node_id}]\n{s.text}" for s in child_sums)
     prompt = _COMPOSE_USER.format(title=node.title or "Chapter", sub_summaries=sub_text[:6000])
     raw = complete(
         messages=[{"role": "user", "content": prompt}],
@@ -288,9 +288,7 @@ def _compose_document(
     if not chapter_summaries:
         return None
 
-    chap_text = "\n\n".join(
-        f"[{s.title or s.node_id}]\n{s.text}" for s in chapter_summaries
-    )
+    chap_text = "\n\n".join(f"[{s.title or s.node_id}]\n{s.text}" for s in chapter_summaries)
     prompt = _DOC_USER.format(filename=doc.filename, chapter_summaries=chap_text[:8000])
     raw = complete(
         messages=[{"role": "user", "content": prompt}],

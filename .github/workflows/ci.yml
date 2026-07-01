@@ -1,0 +1,49 @@
+name: CI
+
+# The project lives in the document-intelligence/ subdirectory of this repository,
+# so every job sets working-directory accordingly. This workflow must live at the
+# repository root (.github/workflows/) for GitHub Actions to execute it.
+
+on:
+  push:
+    branches: ["master", "main", "develop"]
+  pull_request:
+    branches: ["master", "main"]
+
+jobs:
+  lint-and-test:
+    name: Lint, Type-check & Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          version: "latest"
+
+      - name: Install dependencies
+        working-directory: document-intelligence/backend
+        run: uv sync --extra dev
+
+      - name: Lint (ruff)
+        working-directory: document-intelligence/backend
+        run: uv run ruff check .
+
+      - name: Format check (black)
+        working-directory: document-intelligence/backend
+        run: uv run black --check .
+
+      - name: Type check (mypy)
+        working-directory: document-intelligence/backend
+        run: uv run mypy app
+
+      - name: Run tests
+        working-directory: document-intelligence/backend
+        run: uv run pytest

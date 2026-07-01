@@ -84,7 +84,11 @@ def test_entity_store_created() -> None:
             {"name": "John Smith", "type": "director"},
         ],
         relationships=[
-            {"subject": "Tiger Global Management LLC", "object": "the company", "type": "holds_shares_in"},
+            {
+                "subject": "Tiger Global Management LLC",
+                "object": "the company",
+                "type": "holds_shares_in",
+            },
         ],
     )
     with patch("app.structure.entities.complete", return_value=llm_response):

@@ -81,21 +81,35 @@ def _sample_doc() -> ParsedDocument:
 
 
 def _section_llm_response(text: str = "A faithful section summary.") -> str:
-    return json.dumps({
-        "summary": text,
-        "cited_claims": [
-            {"text": "Rising interest rates.", "page": 1, "section": "Market Risk", "excerpt": "Rising interest rates"}
-        ],
-    })
+    return json.dumps(
+        {
+            "summary": text,
+            "cited_claims": [
+                {
+                    "text": "Rising interest rates.",
+                    "page": 1,
+                    "section": "Market Risk",
+                    "excerpt": "Rising interest rates",
+                }
+            ],
+        }
+    )
 
 
 def _compose_llm_response(text: str = "A composed summary.") -> str:
-    return json.dumps({
-        "summary": text,
-        "cited_claims": [
-            {"text": "Revenue grew 20%.", "page": 2, "section": "Revenue Summary", "excerpt": "20% growth"}
-        ],
-    })
+    return json.dumps(
+        {
+            "summary": text,
+            "cited_claims": [
+                {
+                    "text": "Revenue grew 20%.",
+                    "page": 2,
+                    "section": "Revenue Summary",
+                    "excerpt": "20% growth",
+                }
+            ],
+        }
+    )
 
 
 # ── Tests ─────────────────────────────────────────────────────────────────────
@@ -106,13 +120,16 @@ def test_summaries_store_returned() -> None:
     tree = build_tree(doc)
     chunks, _ = chunk_document(doc, tree)
 
-    with patch("app.chunking.summaries.complete", side_effect=[
-        _section_llm_response("Market risk summary."),
-        _compose_llm_response("Risk Factors chapter summary."),
-        _section_llm_response("Revenue summary."),
-        _compose_llm_response("Financials chapter summary."),
-        _compose_llm_response("Executive document summary."),
-    ]):
+    with patch(
+        "app.chunking.summaries.complete",
+        side_effect=[
+            _section_llm_response("Market risk summary."),
+            _compose_llm_response("Risk Factors chapter summary."),
+            _section_llm_response("Revenue summary."),
+            _compose_llm_response("Financials chapter summary."),
+            _compose_llm_response("Executive document summary."),
+        ],
+    ):
         store = build_hierarchical_summaries(doc, tree, chunks)
 
     assert isinstance(store, HierarchicalSummaryStore)
@@ -153,7 +170,9 @@ def test_section_summaries_have_citations() -> None:
         store = build_hierarchical_summaries(doc, tree, chunks)
 
     for sec_sum in store.get_section_summaries():
-        assert len(sec_sum.cited_claims) >= 1, f"Section summary {sec_sum.summary_id} has no citations"
+        assert (
+            len(sec_sum.cited_claims) >= 1
+        ), f"Section summary {sec_sum.summary_id} has no citations"
 
 
 def test_summary_char_count_populated() -> None:
@@ -161,7 +180,9 @@ def test_summary_char_count_populated() -> None:
     tree = build_tree(doc)
     chunks, _ = chunk_document(doc, tree)
 
-    with patch("app.chunking.summaries.complete", return_value=_section_llm_response("Summary text here.")):
+    with patch(
+        "app.chunking.summaries.complete", return_value=_section_llm_response("Summary text here.")
+    ):
         store = build_hierarchical_summaries(doc, tree, chunks)
 
     for s in store.summaries.values():
@@ -173,13 +194,16 @@ def test_document_summary_links_to_chapter_summaries() -> None:
     tree = build_tree(doc)
     chunks, _ = chunk_document(doc, tree)
 
-    with patch("app.chunking.summaries.complete", side_effect=[
-        _section_llm_response("Market risk."),
-        _compose_llm_response("Risk chapter."),
-        _section_llm_response("Revenue."),
-        _compose_llm_response("Financial chapter."),
-        _compose_llm_response("Exec summary."),
-    ]):
+    with patch(
+        "app.chunking.summaries.complete",
+        side_effect=[
+            _section_llm_response("Market risk."),
+            _compose_llm_response("Risk chapter."),
+            _section_llm_response("Revenue."),
+            _compose_llm_response("Financial chapter."),
+            _compose_llm_response("Exec summary."),
+        ],
+    ):
         store = build_hierarchical_summaries(doc, tree, chunks)
 
     doc_sum = store.get_document_summary()

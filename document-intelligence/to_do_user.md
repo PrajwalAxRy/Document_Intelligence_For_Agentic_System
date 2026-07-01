@@ -62,6 +62,33 @@ Things you need to do before the next phase can start. Check off each item when 
 
 ---
 
+## Before Phase 4 (Reasoning Layers)
+
+**No hard blockers** — Phase 4 can start immediately. The items below are deferred Phase 3 tasks you can complete in parallel.
+
+- [ ] **Run the embedding bake-off** *(deferred from Phase 3 — does not block Phase 4)*
+  ```bash
+  python eval/embedding_bakeoff.py --docs eval/sample_docs
+  ```
+  Requires `OPENAI_API_KEY` (and optionally `VOYAGEAI_API_KEY` for the challenger).
+  Fill in the results table in `docs/embedding_selection.md` and commit.
+
+- [ ] **Verify CI is green after Phase 3**
+  Visit https://github.com/PrajwalAxRy/document-intelligence/actions
+  Confirm the Phase 3 commits show a green check.
+
+- [ ] **`ANTHROPIC_API_KEY` is set in `.env`** *(required — already done since Phase 0)*
+  Phase 4 makes live LLM calls for numeric extraction, grounding, and summarization.
+
+- [ ] **Docker / Qdrant are not required for Phase 4 unit tests**
+  The agent milestone (M4.4) does live retrieval, but the first three milestones
+  (numeric fidelity, grounding, summarization) are pure reasoning logic and mock
+  all infrastructure. Start them without Docker running.
+
+- [ ] **`COHERE_API_KEY`** *(only needed for live reranker integration tests — not Phase 4)*
+
+---
+
 ## Recurring (before each phase)
 
 - [ ] Add any new API keys to `.env` as new providers are integrated (Cohere for Phase 3, etc.)

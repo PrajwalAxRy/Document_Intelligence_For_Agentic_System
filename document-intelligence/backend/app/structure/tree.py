@@ -198,7 +198,11 @@ def build_tree(doc: ParsedDocument) -> DocumentTree:
             node_id=node_id,
             doc_version=doc.doc_version,
             node_type=node_type,
-            title=block.text[:120] if node_type not in (NodeType.paragraph, NodeType.footnote) else None,
+            title=(
+                block.text[:120]
+                if node_type not in (NodeType.paragraph, NodeType.footnote)
+                else None
+            ),
             text=block.text,
             page_start=block.page,
             page_end=block.page,
@@ -269,6 +273,7 @@ def _build_section_path(nodes: dict[str, DocumentNode], node_id: str) -> str:
 
 def _propagate_page_ends(root_id: str, nodes: dict[str, DocumentNode]) -> None:
     """Post-order DFS to set page_end = max(children page_end)."""
+
     def dfs(node_id: str) -> int:
         node = nodes[node_id]
         if not node.children_ids:
