@@ -45,6 +45,7 @@ from app.models.eval import (
     ItemResult,
     QuestionCategory,
     RetrievalMetrics,
+    SourceSpan,
 )
 
 GOLDEN_DIR = Path(__file__).parent / "golden"
@@ -69,8 +70,143 @@ def _dummy_pipeline(question: str, item: GoldenItem) -> ItemResult:
     )
 
 
+# ── Retrieval pipeline ────────────────────────────────────────────────────────
+
+def _make_retrieval_pipeline(rerank: bool = False):  # type: ignore[no-untyped-def]
+    """Build a retrieval pipeline function bound to the doc_version in the golden set.
+
+    The pipeline requires:
+      - A running Qdrant instance (dense search)
+      - The BM25 index and chunk_map pre-built from the indexed document
+
+    If Qdrant is unavailable, results fall back to BM25-only with a warning.
+    """
+    _state: dict[str, object] = {}  # lazy-initialised shared state
+
+    def _init() -> bool:
+        """Lazy-init: build BM25 index and chunk_map from the eval sample doc."""
+        if _state.get("ready"):
+            return True
+        try:
+            from app.indexing.bm25 import BM25Index
+            from app.retrieval.sparse import build_bm25_index
+
+            sample_txt = Path(__file__).parent / "sample_docs" / "tiger.txt"
+            if not sample_txt.exists():
+                print("  [WARN] eval/sample_docs/tiger.txt not found — retrieval pipeline unavailable")
+                return False
+
+            text = sample_txt.read_text(encoding="utf-8", errors="ignore")
+            # Build a minimal chunk_map from the raw text (paragraph-split)
+            from app.models.chunks import Chunk, ChunkMetadata, ChunkType
+            paragraphs = [p.strip() for p in text.split("\n\n") if len(p.strip()) > 50]
+            chunks: list[Chunk] = []
+            for i, para in enumerate(paragraphs):
+                meta = ChunkMetadata(
+                    doc_id="tiger",
+                    doc_version="v1",
+                    parser="text",
+                    page_start=max(1, i // 3 + 1),
+                    page_end=max(1, i // 3 + 1),
+                    content_type=ChunkType.text,
+                    char_count=len(para),
+                )
+                chunks.append(Chunk(chunk_id=f"p{i}", text=para, metadata=meta))
+
+            idx = build_bm25_index(chunks)
+            _state["bm25_index"] = idx
+            _state["chunk_map"] = {c.chunk_id: c for c in chunks}
+            _state["ready"] = True
+            print(f"  [INFO] Retrieval pipeline ready — {len(chunks)} chunks from sample doc")
+            return True
+        except Exception as exc:
+            print(f"  [WARN] Could not initialise retrieval pipeline: {exc}")
+            return False
+
+    def _hit_pages(results: list) -> set[int]:  # type: ignore[type-arg]
+        pages: set[int] = set()
+        for r in results:
+            for p in range(r.metadata.page_start, r.metadata.page_end + 1):
+                pages.add(p)
+        return pages
+
+    def _retrieval_metrics(
+        results: list, gold_spans: list[SourceSpan], k: int
+    ) -> RetrievalMetrics:
+        if not results or not gold_spans:
+            return RetrievalMetrics()
+
+        gold_pages: set[int] = {s.page for s in gold_spans}
+        top_k = results[:k]
+        hit_pages = _hit_pages(top_k)
+
+        relevant_retrieved = len(gold_pages & hit_pages)
+        precision = relevant_retrieved / k if k > 0 else 0.0
+        recall = relevant_retrieved / len(gold_pages) if gold_pages else 0.0
+
+        # MRR: rank of first relevant hit
+        mrr = 0.0
+        for rank, r in enumerate(results, start=1):
+            if any(
+                r.metadata.page_start <= s.page <= r.metadata.page_end for s in gold_spans
+            ):
+                mrr = 1.0 / rank
+                break
+
+        return RetrievalMetrics(
+            precision_at_k=precision,
+            recall_at_k=recall,
+            mrr_at_k=mrr,
+            k=k,
+        )
+
+    def pipeline(question: str, item: GoldenItem) -> ItemResult:
+        if not _init():
+            return ItemResult(
+                item_id=item.id,
+                category=item.category,
+                error="retrieval pipeline not initialised",
+            )
+
+        from app.retrieval.retriever import retrieve
+
+        try:
+            results = retrieve(
+                question,
+                "v1",
+                chunk_map=_state["chunk_map"],  # type: ignore[arg-type]
+                bm25_index=_state["bm25_index"],  # type: ignore[arg-type]
+                top_k=10,
+                rerank=rerank,
+                expand=False,  # expansion requires a full DocumentTree
+            )
+        except Exception as exc:
+            return ItemResult(
+                item_id=item.id,
+                category=item.category,
+                error=str(exc),
+            )
+
+        retrieved_spans = [
+            SourceSpan(page=r.metadata.page_start, section=r.metadata.section)
+            for r in results
+        ]
+
+        metrics = _retrieval_metrics(results, item.source_spans, k=5)
+
+        return ItemResult(
+            item_id=item.id,
+            category=item.category,
+            retrieved_spans=retrieved_spans,
+            retrieval=metrics,
+        )
+
+    return pipeline
+
+
 PIPELINES: dict[str, object] = {
     "dummy": _dummy_pipeline,
+    # retrieval pipeline is built lazily in main() to pick up the --rerank flag
 }
 
 
@@ -182,8 +318,16 @@ def main() -> None:
     golden = load_golden_set(args.golden)
     print(f"Loaded golden set v{golden.version} with {len(golden.items)} items from '{golden.source_document}'")
 
-    pipelines_to_run = list(PIPELINES.keys()) if args.full else [args.pipeline]
     rerank = args.rerank == "on"
+
+    # Register the retrieval pipeline (bound to the current rerank flag)
+    PIPELINES["retrieval"] = _make_retrieval_pipeline(rerank=rerank)
+
+    pipelines_to_run: list[str]
+    if args.full:
+        pipelines_to_run = ["dummy", "retrieval"]
+    else:
+        pipelines_to_run = [args.pipeline]
 
     for name in pipelines_to_run:
         fn = PIPELINES.get(name)
