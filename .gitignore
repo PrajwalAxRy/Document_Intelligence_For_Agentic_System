@@ -1,0 +1,66 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+.venv/
+venv/
+env/
+ENV/
+.env
+.env.*
+!.env.example
+*.pyc
+
+# uv
+.uv/
+uv.lock
+
+# Node / Frontend
+node_modules/
+dist/
+.next/
+*.local
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Testing / Coverage
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+coverage.xml
+*.cover
+
+# Docker
+*.override.yml
+
+# Secrets / API keys
+*.pem
+*.key
+secrets/
+
+# Eval outputs (large artifacts, not source)
+eval/reports/
+eval/cache/
+
+# Logs
+*.log
+logs/

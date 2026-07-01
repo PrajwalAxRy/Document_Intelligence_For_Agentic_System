@@ -1,0 +1,52 @@
+"""Tests for app/core/config.py"""
+
+import pytest
+from app.core.config import LLMProvider, Settings
+from pydantic import ValidationError
+
+
+def _settings(monkeypatch: pytest.MonkeyPatch, **env_vars: str) -> Settings:
+    """Build Settings from explicit env vars; clears any real .env influence."""
+    base = {"ANTHROPIC_API_KEY": "sk-ant-test", "LLM_PROVIDER": "anthropic"}
+    base.update(env_vars)
+    for k, v in base.items():
+        monkeypatch.setenv(k, v)
+    return Settings(_env_file=None)  # type: ignore[call-arg]
+
+
+def test_defaults_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    s = _settings(monkeypatch)
+    assert s.llm_provider == LLMProvider.anthropic
+    assert s.anthropic_model_routine == "claude-sonnet-4-6"
+    assert s.anthropic_model_strong == "claude-opus-4-8"
+    assert s.reranker_enabled is True
+    assert s.hyde_enabled is False  # must be off by default
+
+
+def test_missing_anthropic_key_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "anthropic")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    with pytest.raises(ValidationError, match="ANTHROPIC_API_KEY"):
+        Settings(_env_file=None)  # type: ignore[call-arg]
+
+
+def test_missing_openai_key_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    with pytest.raises(ValidationError, match="OPENAI_API_KEY"):
+        Settings(_env_file=None)  # type: ignore[call-arg]
+
+
+def test_openai_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    s = _settings(monkeypatch, LLM_PROVIDER="openai", OPENAI_API_KEY="sk-test")
+    assert s.llm_provider == LLMProvider.openai
+
+
+def test_hyde_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    s = _settings(monkeypatch)
+    assert s.hyde_enabled is False
+
+
+def test_reranker_can_be_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    s = _settings(monkeypatch, RERANKER_ENABLED="false")
+    assert s.reranker_enabled is False
