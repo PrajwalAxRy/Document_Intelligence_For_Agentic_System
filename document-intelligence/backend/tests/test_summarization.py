@@ -278,6 +278,140 @@ def test_summarization_correct_number_survives(
     assert not exec_summary.dropped_claims
 
 
+# ── Metric-swap fabrication: number + wrong label is dropped ──────────────────
+
+
+def _metric_swap_store() -> HierarchicalSummaryStore:
+    """A store whose one chapter carries BOTH a revenue and a profit figure, so a
+    subset numeric test would wrongly pass a profit⇄revenue swap."""
+    chapter = Summary(
+        summary_id="chap-fin",
+        doc_version="v1",
+        level=SummaryLevel.chapter,
+        node_id="node-fin",
+        title="Financial Information",
+        text="Revenue and profit for FY23.",
+        cited_claims=[
+            CitedClaim(text="Revenue was 120 crore in FY23.", page=42, section="Financials"),
+            CitedClaim(text="Profit was 20 crore in FY23.", page=42, section="Financials"),
+        ],
+        source_node_ids=["node-fin"],
+    )
+    store = HierarchicalSummaryStore(doc_version="v1")
+    store.summaries[chapter.node_id] = chapter
+    return store
+
+
+def test_summarization_metric_swap_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A composed claim 'Profit was 120 crore' must be DROPPED: the figure 120
+    belongs to revenue, not profit. A subset test ({120} ⊆ {120,20}) would wrongly
+    pass it; the anchor-token requirement (the number must co-occur with its label
+    in ONE source claim) closes the hole."""
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Financials.",
+                "cited_claims": [
+                    {
+                        "text": "Profit was 120 crore in FY23.",  # swapped: 120 is revenue
+                        "page": 42,
+                        "section": "Financials",
+                    },
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(_metric_swap_store())
+
+    kept = {c.text for c in exec_summary.cited_claims}
+    dropped = {c.text for c in exec_summary.dropped_claims}
+    assert "Profit was 120 crore in FY23." not in kept
+    assert "Profit was 120 crore in FY23." in dropped
+
+
+def test_summarization_genuine_claim_survives_amid_metric_swap_risk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion: a genuinely-supported claim ('Profit was 20 crore') survives
+    against the same number-rich pool — the anchor gate is not refusing everything."""
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Financials.",
+                "cited_claims": [
+                    {"text": "Profit was 20 crore in FY23.", "page": 42, "section": "Financials"},
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(_metric_swap_store())
+    assert "Profit was 20 crore in FY23." in {c.text for c in exec_summary.cited_claims}
+    assert not exec_summary.dropped_claims
+
+
+# ── Numeric normalization: 120 == 120.0 (Decimal, not string) ─────────────────
+
+
+def test_summarization_numeric_normalization_decimal_equal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A faithful claim whose figure is formatted as '120.0' must survive against a
+    source '120' — Decimal comparison treats them equal (finding 4). The old
+    string comparison ('120' != '120.0') would have wrongly dropped it."""
+    store = HierarchicalSummaryStore(doc_version="v1")
+    store.summaries["node-fin"] = Summary(
+        summary_id="chap-fin",
+        doc_version="v1",
+        level=SummaryLevel.chapter,
+        node_id="node-fin",
+        title="Financial Information",
+        text="Revenue.",
+        cited_claims=[
+            CitedClaim(text="Revenue was 120 crore in FY23.", page=42, section="Financials"),
+        ],
+        source_node_ids=["node-fin"],
+    )
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Revenue.",
+                "cited_claims": [
+                    {
+                        "text": "Revenue was 120.0 crore in FY23.",  # 120.0 == 120
+                        "page": 42,
+                        "section": "Financials",
+                    },
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(store)
+    assert "Revenue was 120.0 crore in FY23." in {c.text for c in exec_summary.cited_claims}
+    assert not exec_summary.dropped_claims
+
+
+def test_summarization_numeric_tokens_are_decimals() -> None:
+    """Direct: the summarizer's numeric extraction yields Decimals with Western and
+    Indian thousands grouping normalized (120 == 120.0, 1,20,000 == 120000)."""
+    from decimal import Decimal
+
+    assert summarizer._numeric_tokens("120.0") == {Decimal("120.0")}
+    assert Decimal("120") in summarizer._numeric_tokens("120")
+    assert summarizer._numeric_tokens("1,20,000") == {Decimal("120000")}
+
+
 # ── Provenance: an uncited claim (no page/section) is dropped ─────────────────
 
 

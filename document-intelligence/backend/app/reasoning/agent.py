@@ -74,6 +74,12 @@ Rules you MUST follow:
 - NEVER do arithmetic yourself. Use the `calculate` tool (or `calculate_from_table`
   for values read from a table). Emitting a computed number without the calculator
   is forbidden.
+- When you state a figure that came from a calculator tool, you MUST reference the
+  calc result with its [calc-N] marker (the N shown next to that tool's result),
+  in addition to the document [chunk-id](s) for the underlying numbers, exactly
+  like: `Revenue grew 20% year over year. [chunk-2] [calc-0]`. A computed figure
+  with no [calc-N] reference will be dropped, and any OTHER number in the same
+  claim must be stated by a cited document span or it too will be dropped.
 - Web search is a SEPARATE source class. It must NEVER override a document fact.
   If the web contradicts the document, the document is authoritative. Only if you
   actually use a web fact, reference it with its [web-N] marker so it is cited;
@@ -109,13 +115,22 @@ def _record(output: ToolOutput, name: str, arguments: dict[str, Any]) -> ToolCal
     )
 
 
-def _tool_result_message(name: str, output: ToolOutput) -> dict[str, str]:
-    """Render a tool result back into the transcript, retaining provenance."""
+def _tool_result_message(name: str, output: ToolOutput, calc_markers: list[int]) -> dict[str, str]:
+    """Render a tool result back into the transcript, retaining provenance.
+
+    When the tool produced admissible calc result(s), their run-order ``[calc-N]``
+    marker(s) are surfaced in the transcript so the model can *reference* the exact
+    computed figure in its final answer (mirroring the ``[web-N]`` mechanism). The
+    grounding layer only admits a computed number the model references this way.
+    """
     body = output.text or "(no result)"
+    if calc_markers:
+        marker_note = " ".join(f"[calc-{i}]" for i in calc_markers)
+        body += f"\n(reference this computed figure as {marker_note})"
     return {"role": "user", "content": f"[tool:{name} result]\n{body}"}
 
 
-def _collect_calc(output: ToolOutput, sink: list[CalcResult]) -> None:
+def _collect_calc(output: ToolOutput, sink: list[CalcResult]) -> list[int]:
     """Capture the deterministic CalcResult(s) a calculator tool produced.
 
     The ``calculate`` tool yields a :class:`CalcResult`; ``calculate_from_table``
@@ -124,18 +139,27 @@ def _collect_calc(output: ToolOutput, sink: list[CalcResult]) -> None:
     the grounding layer can admit a referenced computed figure via its calculation
     provenance. Flagged/abstained results are never collected — an unsafe figure
     must not become admissible.
+
+    Returns the run-order indices (into ``sink``) of the calc(s) just appended, so
+    the caller can render their ``[calc-N]`` markers into the transcript. The index
+    a marker carries is exactly the calc's position in the list handed to the
+    grounding layer, keeping the marker the model sees and the calc grounding
+    admits perfectly aligned.
     """
     calc = output.calc
     if calc is None:
-        return
+        return []
     if isinstance(calc, CalcResult):
         if not calc.is_flagged:
             sink.append(calc)
+            return [len(sink) - 1]
     elif isinstance(calc, TableAnswer):
         if calc.abstained or calc.is_flagged:
-            return
+            return []
         if calc.calc is not None and not calc.calc.is_flagged:
             sink.append(calc.calc)
+            return [len(sink) - 1]
+    return []
 
 
 def _dedupe_results(results: list[SearchResult]) -> list[SearchResult]:
@@ -271,12 +295,13 @@ def run_agent(
 
         doc_results.extend(output.results)
         web_results.extend(output.web_results)
-        _collect_calc(output, calc_results)
+        calc_markers = _collect_calc(output, calc_results)
 
         # Append the model's own tool-call turn and our result so the transcript
-        # stays coherent for the next round.
+        # stays coherent for the next round. Any [calc-N] markers are surfaced so
+        # the model can reference the exact computed figure it just obtained.
         messages.append({"role": "assistant", "content": f"[calling tool {name}]"})
-        messages.append(_tool_result_message(name, output))
+        messages.append(_tool_result_message(name, output, calc_markers))
 
     doc_results = _dedupe_results(doc_results)
 

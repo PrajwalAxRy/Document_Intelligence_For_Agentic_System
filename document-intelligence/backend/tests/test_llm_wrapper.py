@@ -24,6 +24,33 @@ def test_complete_import() -> None:
     assert callable(llm.embed)
 
 
+class _Block:
+    """A fake Anthropic content block (thinking/tool_use/text)."""
+
+    def __init__(self, type_: str, text: str | None = None) -> None:
+        self.type = type_
+        if text is not None:
+            self.text = text
+
+
+def test_first_text_block_scans_past_non_text() -> None:
+    """A non-text first block (thinking/tool_use) must not raise; the scanner finds
+    the first actual text block (finding 5)."""
+    from app.core.llm import _first_text_block
+
+    content = [_Block("thinking"), _Block("text", "the answer")]
+    assert _first_text_block(content) == "the answer"
+
+
+def test_first_text_block_no_text_returns_empty() -> None:
+    """No text block at all → empty string, not AttributeError."""
+    from app.core.llm import _first_text_block
+
+    assert _first_text_block([_Block("tool_use")]) == ""
+    assert _first_text_block([]) == ""
+    assert _first_text_block(None) == ""
+
+
 # ── Integration test (opt-in, requires ANTHROPIC_API_KEY in .env) ─────────────
 
 

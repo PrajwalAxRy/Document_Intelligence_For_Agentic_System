@@ -25,6 +25,27 @@ ToolResult = dict[str, Any]  # {"tool_name": str, "arguments": dict, "raw": Any}
 Embedding = list[float]
 
 
+# ── Anthropic content-block helpers ───────────────────────────────────────────
+
+
+def _first_text_block(content: Any) -> str:
+    """Return the text of the first ``type=="text"`` block, or ``""``.
+
+    Anthropic responses are a LIST of content blocks whose FIRST element is not
+    guaranteed to be text — a thinking or tool_use block can precede it. Indexing
+    ``content[0].text`` blindly would raise ``AttributeError`` on such a response.
+    Scan for the first text block and fall back to an empty string (fail-soft) when
+    none is present.
+    """
+    if not content:
+        return ""
+    for block in content:
+        if getattr(block, "type", None) == "text":
+            text = getattr(block, "text", "")
+            return text if isinstance(text, str) else ""
+    return ""
+
+
 # ── Completion ────────────────────────────────────────────────────────────────
 
 
@@ -81,7 +102,7 @@ def _anthropic_complete(
         kwargs["system"] = system
 
     response = client.messages.create(**kwargs)
-    text: str = response.content[0].text
+    text: str = _first_text_block(response.content)
     log.debug(
         "anthropic_complete",
         model=kwargs["model"],
@@ -174,8 +195,9 @@ def _anthropic_tool_call(
         if block.type == "tool_use":
             return {"tool_name": block.name, "arguments": block.input, "raw": block}
 
-    # No tool called — return text
-    return response.content[0].text if response.content else ""
+    # No tool called — return the first text block (may be preceded by non-text
+    # blocks such as thinking), or "" when there is none.
+    return _first_text_block(response.content)
 
 
 def _openai_tool_call(

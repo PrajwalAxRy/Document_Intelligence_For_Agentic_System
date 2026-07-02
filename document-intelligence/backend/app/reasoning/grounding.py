@@ -79,6 +79,14 @@ it is admitted on provenance, so it carries a high, floor-clearing confidence.""
 _CITATION_RE = re.compile(r"\[([^\[\]]+)\]")
 _EXCERPT_MAX = 300
 
+# A ``calc-N`` citation marker the model uses to *reference* a specific
+# deterministic calc result (indexed in the order the tools produced them during
+# the run), analogous to the ``[web-N]`` mechanism. Matched (via ``fullmatch``)
+# against the bracketed markers :func:`parse_claims` strips off a claim. A numeric
+# claim is only admitted via a calculation when it explicitly references the calc
+# that produced its figure — never on a bare value collision against the pool.
+_CALC_MARKER_RE = re.compile(r"calc-(\d+)")
+
 
 # ── Phase-2a: structural check (pure / deterministic) ─────────────────────────
 
@@ -143,15 +151,26 @@ def _numeric_tokens(text: str) -> set[Decimal]:
     return tokens
 
 
-def _calc_citation(calc: CalcResult) -> Citation:
+def _calc_index(calc: CalcResult, calc_results: list[CalcResult]) -> int | None:
+    """The run-order index of ``calc`` in ``calc_results`` (its ``[calc-N]`` id)."""
+    for i, c in enumerate(calc_results):
+        if c is calc:
+            return i
+    return None
+
+
+def _calc_citation(calc: CalcResult, index: int | None = None) -> Citation:
     """Build a ``source_class=calculation`` Citation carrying a CalcResult's provenance.
 
     The computed figure is admitted on the strength of this calculator run — the
     exact expression/operation, operands, result, and any source-cell provenance —
-    not on lexical entailment against a prose span.
+    not on lexical entailment against a prose span. ``index`` is the calc's
+    run-order ``[calc-N]`` id so the citation resolves back to the marker the claim
+    referenced.
     """
+    chunk_id = f"calc-{index}" if index is not None else f"calc-{calc.operation}"
     return Citation(
-        chunk_id=f"calc-{calc.operation}",
+        chunk_id=chunk_id,
         source_class=SourceClass.calculation,
         calc_provenance=CalcProvenance(
             expression=calc.expression,
@@ -165,20 +184,69 @@ def _calc_citation(calc: CalcResult) -> Citation:
     )
 
 
-def _match_calc(claim_text: str, calc_results: list[CalcResult]) -> CalcResult | None:
-    """Return a CalcResult whose value appears as a numeric literal in the claim.
+def _referenced_calcs(markers: list[str], calc_results: list[CalcResult]) -> list[CalcResult]:
+    """Resolve the ``calc-N`` citation markers on a claim to the calcs they index.
 
-    This is what lets a correctly-calculated number survive: its value must have
-    been produced by the deterministic calculator during the run. A free-hand
-    number with no matching CalcResult finds nothing here and stays inadmissible.
+    ``markers`` are the bracketed citation tokens :func:`parse_claims` stripped off
+    the claim (e.g. ``["chunk-2", "calc-0"]``); only the ``calc-N`` ones matter
+    here. Only markers whose index is in range for this run's ``calc_results``
+    resolve; an out-of-range or absent marker resolves to nothing. This is the
+    *explicit* linkage — analogous to ``[web-N]`` — that replaces the old, unsafe
+    "any value matches any calc" pooling: a claim borrows a calc value only by
+    citing the exact calc that produced it.
+    """
+    resolved: list[CalcResult] = []
+    seen: set[int] = set()
+    for marker in markers:
+        m = _CALC_MARKER_RE.fullmatch(marker.strip())
+        if m is None:
+            continue
+        idx = int(m.group(1))
+        if idx in seen:
+            continue
+        seen.add(idx)
+        if 0 <= idx < len(calc_results):
+            resolved.append(calc_results[idx])
+    return resolved
+
+
+def _numbers_all_accounted(
+    claim_text: str,
+    *,
+    span_supported: bool,
+    referenced_calcs: list[CalcResult],
+) -> bool:
+    """Every numeric literal in the claim must be span-supported OR calc-backed.
+
+    Fail-closed numeric fidelity: a numeric claim is only admissible via a
+    calculation when NO number rides along unaccounted. Concretely, each numeric
+    literal in the claim must either be entailed by the cited span (``span_supported``
+    — the entailment judge vouched for the prose, which covers its numbers) or be
+    the exact ``value`` of one of the calcs the claim explicitly references
+    (Decimal-equality). A claim that mixes a genuine calc figure with a fabricated
+    figure the span does not state fails here and is dropped.
     """
     claim_nums = _numeric_tokens(claim_text)
     if not claim_nums:
-        return None
-    for calc in calc_results:
-        if calc.value in claim_nums:
-            return calc
-    return None
+        return False  # calc admission is only for claims that assert a number
+    if span_supported:
+        # The entailment judge affirmed the prose (and thus its figures); the
+        # referenced calc only needs to attest the deterministic operation.
+        return True
+    calc_values = {c.value for c in referenced_calcs}
+    return claim_nums <= calc_values
+
+
+def _calc_matches_claim(claim_text: str, referenced_calcs: list[CalcResult]) -> list[CalcResult]:
+    """The referenced calcs whose exact value the claim actually asserts.
+
+    A ``[calc-N]`` reference only earns a calculation citation if the calc's
+    ``value`` appears as a numeric literal in the claim (Decimal-equality) — a
+    stray or mis-indexed reference to a value the claim does not state attaches no
+    provenance and cannot rescue the claim.
+    """
+    claim_nums = _numeric_tokens(claim_text)
+    return [c for c in referenced_calcs if c.value in claim_nums]
 
 
 def structural_check(
@@ -313,14 +381,24 @@ def ground_answer(
     Numeric fidelity — the calculation source class
     -----------------------------------------------
     ``calc_results`` are the deterministic :class:`CalcResult`s produced by the
-    ``calculate`` / ``calculate_from_table`` tools during the run. A claim whose
-    numeric literal matches one of these results is admitted **via its calculation
-    provenance** (a ``source_class=calculation`` citation), even if the prose span
-    does not lexically state the computed figure — a correctly-calculated number is
-    accepted on the strength of the calculator, not the entailment judge. Crucially,
-    a claim must still resolve to a retrieved document span (structural check) for
-    its context; and a number with NO matching CalcResult that the span does not
-    entail remains inadmissible (free-hand numbers are still dropped).
+    ``calculate`` / ``calculate_from_table`` tools during the run, indexed in
+    production order so the model can reference calc N as ``[calc-N]`` (mirroring
+    ``[web-N]``). A numeric claim is admitted **via calculation** ONLY when ALL of:
+
+    1. it explicitly references a ``[calc-N]`` marker resolving to a calc in this
+       run's ``calc_results``;
+    2. the referenced calc's ``value`` equals the claim's asserted number
+       (Decimal-equality); and
+    3. **every** numeric literal in the claim is accounted for — each is either
+       span-supported (the entailment judge vouched for the prose) or is the exact
+       value of a referenced calc. No unaccounted/fabricated number may ride along.
+
+    Otherwise the numeric claim is dropped (fail-closed). There is no "any value
+    matches any calc" pooling: a value collision alone never admits a claim, a
+    calc never rescues a claim whose OTHER numbers are fabricated, and a calc is
+    never allowed to overturn a ``support_check`` rejection unless the number(s)
+    are positively linked by (1)–(3). A claim must still resolve to a retrieved
+    document span (structural check) for its context.
 
     After dropping, the abstention heuristic decides whether enough trustworthy,
     grounded content remains; if not, a first-class "I don't know" is returned.
@@ -355,21 +433,33 @@ def ground_answer(
         )
         supported, confidence = support_check(claim.text, evidence)
 
-        # Numeric-fidelity path: a calculated figure the span does not literally
-        # state is still admissible if it matches a deterministic CalcResult from
-        # this run — accepted via the calculation citation, not lexical entailment.
-        matched_calc = _match_calc(claim.text, calcs)
-        if not supported and matched_calc is not None:
-            grounded.append(
-                GroundedClaim(
-                    text=claim.text,
-                    citations=[*citations, _calc_citation(matched_calc)],
-                    verdict=SupportVerdict.supported,
-                    confidence=CALC_CONFIDENCE,
-                )
-            )
-            continue
+        # Resolve any [calc-N] the claim explicitly references, then keep only the
+        # referenced calcs whose exact value the claim actually asserts. This is the
+        # ONLY link between a claim and a calc — no bare value-collision pooling.
+        referenced = _referenced_calcs(claim.citations, calcs)
+        matched_calcs = _calc_matches_claim(claim.text, referenced)
+
+        # Numeric-fidelity path: admit a numeric claim the span does not entail ONLY
+        # if it explicitly references a value-matching calc AND every numeric literal
+        # in it is accounted for (span-supported or backed by a referenced calc). A
+        # fabricated number riding along, or a value collision without a reference,
+        # fails here and the claim is dropped.
         if not supported:
+            if matched_calcs and _numbers_all_accounted(
+                claim.text, span_supported=False, referenced_calcs=matched_calcs
+            ):
+                grounded.append(
+                    GroundedClaim(
+                        text=claim.text,
+                        citations=[
+                            *citations,
+                            *(_calc_citation(c, _calc_index(c, calcs)) for c in matched_calcs),
+                        ],
+                        verdict=SupportVerdict.supported,
+                        confidence=CALC_CONFIDENCE,
+                    )
+                )
+                continue
             dropped.append(
                 DroppedClaim(
                     text=claim.text,
@@ -379,11 +469,13 @@ def ground_answer(
             )
             continue
 
-        # Supported by the span; if it also references a computed value, attach the
-        # calculation provenance so the figure is auditable back to the calculator.
-        claim_citations = list(citations)
-        if matched_calc is not None:
-            claim_citations.append(_calc_citation(matched_calc))
+        # Supported by the span; if it also references a value-matching computed
+        # value, attach the calculation provenance so the figure is auditable back
+        # to the calculator (the span already vouches for its numbers).
+        claim_citations = [
+            *citations,
+            *(_calc_citation(c, _calc_index(c, calcs)) for c in matched_calcs),
+        ]
         grounded.append(
             GroundedClaim(
                 text=claim.text,

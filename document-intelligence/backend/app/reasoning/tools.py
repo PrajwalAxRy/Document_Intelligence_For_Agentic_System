@@ -41,7 +41,7 @@ from app.models.chunks import Chunk, ChunkType
 from app.models.document import ParsedDocument, ParsedTable
 from app.models.entities import EntityStore, EntityType
 from app.models.grounding import Citation, SourceClass
-from app.models.numeric import CalcResult, NumericGuardError, TableAnswer
+from app.models.numeric import CalcResult, CellProvenance, NumericGuardError, TableAnswer
 from app.models.retrieval import SearchResult
 from app.models.structure import DocumentTree
 from app.reasoning import numeric, table_qa
@@ -408,17 +408,60 @@ def web_search(ctx: ToolContext, *, query: str, top_k: int = 5) -> ToolOutput:
 # ── Calculator tool (the ONLY arithmetic path) ────────────────────────────────
 
 
+def _parse_operand_provenance(
+    raw: list[dict[str, Any]] | None,
+) -> list[CellProvenance]:
+    """Coerce model-supplied operand-provenance dicts into :class:`CellProvenance`.
+
+    Fail-soft: malformed or incomplete entries are skipped rather than crashing the
+    tool — a missing/garbled provenance record must not stop the deterministic
+    calculation from running (the surrounding claim's numbers are still gated by the
+    grounding layer). Well-formed entries are recorded so the calc citation can
+    resolve each operand back to its source cell.
+    """
+    if not raw:
+        return []
+    cells: list[CellProvenance] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            cells.append(CellProvenance(**entry))
+        except Exception:  # pragma: no cover - defensive; skip malformed entries
+            continue
+    return cells
+
+
 def calculate(
-    ctx: ToolContext, *, expression: str, unit: str | None = None
+    ctx: ToolContext,
+    *,
+    expression: str,
+    unit: str | None = None,
+    operand_provenance: list[dict[str, Any]] | None = None,
 ) -> ToolOutput:  # noqa: ARG001
     """Evaluate arithmetic deterministically — the ONLY arithmetic path.
 
     The model supplies a formula string (numbers it has already read from cited
     cells); this routes through :func:`app.reasoning.numeric.calculate`, which
     computes the value exactly. LLMs never do free-hand arithmetic.
+
+    ``operand_provenance`` optionally binds the operands to the source cells they
+    were read from; when supplied it is recorded on the resulting
+    :class:`~app.models.numeric.CalcResult` (and thus on the calculation citation).
+    Prefer :func:`calculate_from_table` for cell-bound math — it reads numbers
+    straight from arithmetic-checked cells rather than trusting operands the model
+    transcribed into the expression.
+
+    Note on groundedness: a calc citation attests only the DETERMINISTIC operation
+    (this exact expression yields this exact value). It does NOT by itself vouch
+    that the operands are document-grounded. That is enforced separately by the
+    grounding layer: the surrounding claim must still have every non-calc number
+    span-supported (see :func:`app.reasoning.grounding.ground_answer`), so a
+    free-hand operand that never appears in cited evidence cannot survive.
     """
+    provenance = _parse_operand_provenance(operand_provenance)
     try:
-        result = numeric.calculate(expression, unit=unit)
+        result = numeric.calculate(expression, unit=unit, provenance=provenance)
     except NumericGuardError as exc:
         return ToolOutput(
             text=f"Calculation refused: {exc.flag.message}",
@@ -681,13 +724,33 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": (
             "Evaluate an arithmetic expression EXACTLY. This is the ONLY way to "
             "produce a number from other numbers — never do arithmetic yourself. "
-            "Supply numbers you have already read from cited cells."
+            "Supply numbers you have already read from cited cells. Optionally bind "
+            "each operand to its source cell via operand_provenance; prefer "
+            "calculate_from_table when the operands come straight from a table."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "expression": _str_prop("Arithmetic expression, e.g. '(120-100)/100*100'."),
                 "unit": _str_prop("Optional unit label for the result, e.g. '%'."),
+                "operand_provenance": {
+                    "type": "array",
+                    "description": (
+                        "Optional source-cell provenance for the operands used in the "
+                        "expression, so each number resolves back to its cell."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "table_id": _str_prop("Source table identifier."),
+                            "page": _int_prop("1-based page number of the cell."),
+                            "row": _int_prop("Row index of the cell."),
+                            "col": _int_prop("Column index of the cell."),
+                            "label": _str_prop("Optional human label for the cell."),
+                        },
+                        "required": ["table_id", "page", "row", "col"],
+                    },
+                },
             },
             "required": ["expression"],
         },

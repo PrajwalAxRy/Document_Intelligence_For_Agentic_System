@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import re
+from decimal import Decimal, InvalidOperation
 
 from app.core.llm import complete
 from app.core.logging import get_logger
@@ -119,20 +120,81 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text.strip().lower())
 
 
-# Numeric tokens: integers/decimals with optional thousands separators, percent
-# signs, or currency-magnitude suffixes are handled via digit extraction. We
-# compare the SET of numeric literals, so a changed figure (920 vs 120) fails.
-_NUMBER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
+# Numeric tokens: integers/decimals with optional thousands separators (both the
+# Western 1,200 and the Indian 1,20,000 grouping) or a decimal part. Compared as
+# Decimals so 120 == 120.0 (a faithful claim is not dropped over formatting) while
+# an altered figure (920 vs 120) still fails.
+_NUMBER_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+
+# Non-numeric anchor tokens: strip pure-number and trivial stopword tokens so the
+# comparison keys on the claim's SUBJECT/LABEL words (e.g. "profit", "revenue"),
+# which is what distinguishes a metric-swap fabrication from a faithful restatement.
+_STOPWORDS = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "of",
+        "to",
+        "in",
+        "on",
+        "at",
+        "for",
+        "and",
+        "or",
+        "is",
+        "was",
+        "were",
+        "are",
+        "be",
+        "as",
+        "by",
+        "with",
+        "its",
+        "it",
+        "that",
+        "this",
+        "from",
+        "per",
+        "will",
+        "has",
+        "have",
+        "had",
+        "which",
+        "their",
+    }
+)
 
 
-def _numeric_tokens(text: str) -> set[str]:
-    """Extract the set of numeric literals from ``text`` (thousands-separator free).
+def _numeric_tokens(text: str) -> set[Decimal]:
+    """Extract the set of numeric literals from ``text`` as Decimals for comparison.
 
-    ``"Revenue was 1,200.00 crore"`` → ``{"1200.00"}``. Used to enforce exact
-    numeric fidelity: a composed claim may only be accepted by a source claim that
-    contains the SAME figures.
+    ``"Revenue was 1,200.00 crore"`` → ``{Decimal("1200.00")}``. Compared as
+    Decimals (not strings) so ``120`` equals ``120.0`` and the Indian grouping
+    ``1,20,000`` equals ``120000`` — a faithful figure is never dropped over
+    formatting, while an altered figure still fails the fidelity gate.
     """
-    return {m.group().replace(",", "") for m in _NUMBER_RE.finditer(text)}
+    tokens: set[Decimal] = set()
+    for m in _NUMBER_RE.finditer(text):
+        try:
+            tokens.add(Decimal(m.group().replace(",", "")))
+        except InvalidOperation:  # pragma: no cover - regex guarantees parseable
+            continue
+    return tokens
+
+
+def _anchor_tokens(text: str) -> set[str]:
+    """The claim's key non-numeric words (subject/label), stopwords/numbers removed."""
+    words = _normalize(text).split()
+    anchors: set[str] = set()
+    for w in words:
+        stripped = w.strip("₹%.,()")
+        if not stripped or stripped in _STOPWORDS:
+            continue
+        if _NUMBER_RE.fullmatch(stripped):
+            continue
+        anchors.add(stripped)
+    return anchors
 
 
 def _numeric_fidelity_ok(claim: CitedClaim, src: CitedClaim) -> bool:
@@ -140,7 +202,8 @@ def _numeric_fidelity_ok(claim: CitedClaim, src: CitedClaim) -> bool:
 
     Fail-closed on figures: if the composed claim introduces or alters a number
     that the supporting source claim does not contain, the match is rejected. A
-    claim with no numbers is unaffected by this gate.
+    claim with no numbers is unaffected by this gate. Decimal comparison means
+    ``120`` matches ``120.0`` — faithful restatements are not penalised.
     """
     claim_nums = _numeric_tokens(claim.text)
     if not claim_nums:
@@ -153,20 +216,28 @@ def _supported_by_pool(claim: CitedClaim, pool: list[CitedClaim]) -> bool:
     """Faithfulness check: is this claim traceable to an underlying summary claim?
 
     Deterministic and fail-closed. A composed claim is accepted only if some
-    underlying (section/chapter) claim overlaps it substantially — either an
-    exact match, a containment relationship, or a strong token overlap — AND that
-    same source claim carries every numeric literal the composed claim asserts.
-    The numeric-fidelity gate is what stops a high-overlap fabrication like
-    "Revenue was 920 crore" from being accepted against "Revenue was 120 crore":
-    lexical overlap alone (0.83 here) is not enough when a figure has changed.
-    Anything else is treated as an unsupported (possibly fabricated) claim and
-    dropped. This mirrors the grounding layer's discipline: we never keep a claim
-    we cannot trace to source.
+    SINGLE underlying (section/chapter) claim aligns with it on BOTH content and
+    figures:
+
+    - **lexical alignment** — an exact match, a containment relationship, or strong
+      token overlap; AND
+    - for a claim that carries numbers, that same source claim must contain EVERY
+      numeric literal the composed claim asserts (:func:`_numeric_fidelity_ok`) AND
+      its key non-numeric ANCHOR tokens (subject/label) must also align.
+
+    The anchor requirement is what closes the metric-swap hole: "profit was 120
+    crore" must NOT be accepted against "revenue 120, profit 20" merely because the
+    number 120 appears *somewhere* in a number-rich pool. The number and the label
+    it is attached to must co-occur in one and the same source claim. Anything else
+    is treated as an unsupported (possibly fabricated) claim and dropped — mirroring
+    the grounding layer's discipline of never keeping a claim we cannot trace.
     """
     claim_norm = _normalize(claim.text)
     if not claim_norm:
         return False
     claim_tokens = set(claim_norm.split())
+    claim_has_numbers = bool(_numeric_tokens(claim.text))
+    claim_anchors = _anchor_tokens(claim.text)
     for src in pool:
         src_norm = _normalize(src.text)
         if not src_norm:
@@ -177,9 +248,17 @@ def _supported_by_pool(claim: CitedClaim, pool: list[CitedClaim]) -> bool:
         if not lexically_matches and claim_tokens:
             overlap = len(claim_tokens & set(src_norm.split())) / len(claim_tokens)
             lexically_matches = overlap >= 0.6
-        # A lexical match is only trustworthy if the figures also match exactly.
-        if lexically_matches and _numeric_fidelity_ok(claim, src):
-            return True
+        if not lexically_matches:
+            continue
+        # Figures must match exactly against THIS source claim.
+        if not _numeric_fidelity_ok(claim, src):
+            continue
+        # For a numeric claim, the label the number is attached to must co-occur in
+        # the same source claim — not merely somewhere in a number-rich pool. This
+        # blocks a metric swap (profit⇄revenue) that shares a figure by coincidence.
+        if claim_has_numbers and claim_anchors and not claim_anchors <= _anchor_tokens(src.text):
+            continue
+        return True
     return False
 
 

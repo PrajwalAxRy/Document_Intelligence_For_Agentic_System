@@ -205,8 +205,9 @@ def test_agent_calc_number_survives_via_calculation_citation(
             "arguments": {"expression": "(120-100)/100*100", "unit": "%"},
             "raw": None,
         },
-        # chunk-2 states 120 and 100 crore but NOT the computed 20%.
-        "Revenue grew 20% year over year. [chunk-2]",
+        # chunk-2 states 120 and 100 crore but NOT the computed 20%; the model
+        # references the calc result explicitly via [calc-0].
+        "Revenue grew 20% year over year. [chunk-2] [calc-0]",
     ]
     _script_tool_call(monkeypatch, script)
     # The entailment judge does NOT find "20%" in the span → would drop without
@@ -248,6 +249,55 @@ def test_agent_freehand_number_without_calc_dropped(
     assert "37" not in answer.answer_text
 
 
+def test_agent_calc_value_collision_without_reference_dropped(
+    monkeypatch: pytest.MonkeyPatch, ctx: ToolContext
+) -> None:
+    """End-to-end: a calc produces 20, but the model states an UNRELATED '20%'
+    claim without referencing [calc-0]. Pure value collision must not admit it —
+    the claim is dropped and the answer abstains."""
+    script = [
+        {"tool_name": "search_bm25", "arguments": {"query": "revenue"}, "raw": None},
+        {
+            "tool_name": "calculate",
+            "arguments": {"expression": "(120-100)/100*100", "unit": "%"},
+            "raw": None,
+        },
+        # No [calc-0] reference; the span (about revenue) does not entail a payout ratio.
+        "The dividend payout ratio is 20%. [chunk-2]",
+    ]
+    _script_tool_call(monkeypatch, script)
+    _always_support(monkeypatch, supported=False)
+
+    answer = agent.run_agent("What is the dividend payout ratio?", ctx)
+
+    assert answer.abstained is True
+    assert not any(c.source_class.value == "calculation" for c in answer.citations)
+
+
+def test_agent_calc_marker_surfaced_in_transcript(
+    monkeypatch: pytest.MonkeyPatch, ctx: ToolContext
+) -> None:
+    """The agent surfaces a [calc-N] marker in the transcript after a calc tool
+    runs, so the model can reference the exact computed figure."""
+    script = [
+        {
+            "tool_name": "calculate",
+            "arguments": {"expression": "(120-100)/100*100", "unit": "%"},
+            "raw": None,
+        },
+        "Revenue grew 20% year over year. [chunk-2] [calc-0]",
+    ]
+    calls = _script_tool_call(monkeypatch, script)
+    _always_support(monkeypatch, supported=False)
+
+    agent.run_agent("What was revenue growth?", ctx)
+
+    # The transcript the model saw for its final compose contains the [calc-0] marker.
+    final_messages = calls[-1]["messages"]
+    transcript = "\n".join(m["content"] for m in final_messages)
+    assert "[calc-0]" in transcript
+
+
 def test_calculate_tool_is_only_arithmetic_path(ctx: ToolContext) -> None:
     """The calculate tool computes exactly and refuses unsafe expressions."""
     out = tools_mod.calculate(ctx, expression="(120-100)/100*100", unit="%")
@@ -257,6 +307,34 @@ def test_calculate_tool_is_only_arithmetic_path(ctx: ToolContext) -> None:
 
     bad = tools_mod.calculate(ctx, expression="__import__('os')")
     assert bad.ok is False  # rejected by the safe evaluator, no crash
+
+
+def test_calculate_tool_records_operand_provenance(ctx: ToolContext) -> None:
+    """When operand cell-provenance is supplied, it is recorded on the CalcResult
+    so each operand resolves back to its source cell (finding 2)."""
+    out = tools_mod.calculate(
+        ctx,
+        expression="(120-100)/100*100",
+        unit="%",
+        operand_provenance=[
+            {"table_id": "t1", "page": 42, "row": 1, "col": 2, "label": "FY23 revenue"},
+            {"table_id": "t1", "page": 42, "row": 1, "col": 1, "label": "FY22 revenue"},
+        ],
+    )
+    assert out.ok is True
+    assert out.calc is not None
+    assert len(out.calc.provenance) == 2
+    assert out.calc.provenance[0].table_id == "t1"
+    assert out.calc.provenance[0].page == 42
+    # A malformed provenance entry is skipped, not fatal; the calc still runs.
+    out2 = tools_mod.calculate(
+        ctx,
+        expression="1+1",
+        operand_provenance=[{"garbage": True}],
+    )
+    assert out2.ok is True
+    assert out2.calc is not None
+    assert out2.calc.provenance == []
 
 
 # ── Web precedence: web never overrides a document fact ───────────────────────

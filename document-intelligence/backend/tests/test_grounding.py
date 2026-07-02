@@ -238,9 +238,9 @@ def test_grounding_only_supported_claims_survive_mixed(
 def test_grounding_calc_number_admitted_via_calculation_citation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A figure the span does not literally state is admitted when it matches a
-    deterministic CalcResult — via a source_class=calculation citation, not the
-    entailment judge (which here says NO)."""
+    """A figure the span does not literally state is admitted when the claim
+    EXPLICITLY references the value-matching calc via a [calc-N] marker — via a
+    source_class=calculation citation, not the entailment judge (which says NO)."""
     from decimal import Decimal
 
     from app.models.numeric import CalcResult, Operation
@@ -254,13 +254,14 @@ def test_grounding_calc_number_admitted_via_calculation_citation(
         unit="%",
     )
     ga = grounding.ground_answer(
-        "Revenue grew 20% year over year. [chunk-1]",
+        "Revenue grew 20% year over year. [chunk-1] [calc-0]",
         results,
         calc_results=[calc],
     )
     assert ga.abstained is False
     calc_cites = [c for c in ga.claims[0].citations if c.source_class == SourceClass.calculation]
     assert calc_cites
+    assert calc_cites[0].chunk_id == "calc-0"
     assert calc_cites[0].calc_provenance is not None
     assert calc_cites[0].calc_provenance.expression == "(120-100)/100*100"
 
@@ -279,12 +280,112 @@ def test_grounding_freehand_number_without_calc_dropped(
     # A calc exists but for a DIFFERENT value (20), not the fabricated 37.
     calc = CalcResult(operation=Operation.expression, value=Decimal("20"), expression="x")
     ga = grounding.ground_answer(
-        "Revenue grew 37% year over year. [chunk-1]",
+        "Revenue grew 37% year over year. [chunk-1] [calc-0]",
         results,
         calc_results=[calc],
     )
     assert ga.abstained is True
     assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+# ── Calc contamination holes (batch-E fix): value collision never admits ───────
+
+
+def test_grounding_calc_value_collision_without_reference_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HOLE 1: CalcResult=20 (a growth rate) must NOT admit an unrelated claim
+    'The dividend payout ratio is 20%.' by pure value collision. Without a
+    [calc-N] reference the claim is dropped (span does not entail it either)."""
+    from decimal import Decimal
+
+    from app.models.numeric import CalcResult, Operation
+
+    _mock_complete(monkeypatch, "NO\n0.9")
+    results = [_result("chunk-1", "Revenue was 120 crore in FY23 and 100 crore in FY22.")]
+    calc = CalcResult(
+        operation=Operation.growth_rate, value=Decimal("20"), expression="x", unit="%"
+    )
+    ga = grounding.ground_answer(
+        "The dividend payout ratio is 20%. [chunk-1]",  # no [calc-0] reference
+        results,
+        calc_results=[calc],
+    )
+    assert ga.abstained is True
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+def test_grounding_calc_reference_with_fabricated_number_riding_along_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HOLE 2: CalcResult=1200 must NOT admit 'Revenue grew 24% to 1,200 crore'
+    with a fabricated 24% riding along. Even with a correct [calc-0] reference for
+    1200, the unaccounted 24 (not span-supported, not calc-backed) drops the whole
+    claim — no fabricated number rides in on a real calc."""
+    from decimal import Decimal
+
+    from app.models.numeric import CalcResult, Operation
+
+    _mock_complete(monkeypatch, "NO\n0.9")  # span does not entail 24% or 1200
+    results = [_result("chunk-1", "Revenue was 120 crore in FY23 and 100 crore in FY22.")]
+    calc = CalcResult(operation=Operation.sum, value=Decimal("1200"), expression="x")
+    ga = grounding.ground_answer(
+        "Revenue grew 24% to 1,200 crore. [chunk-1] [calc-0]",
+        results,
+        calc_results=[calc],
+    )
+    assert ga.abstained is True
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+    assert not ga.claims
+
+
+def test_grounding_calc_pool_not_borrowable_across_claims(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HOLE 3: the calc pool is not a free-for-all — a claim that does not
+    reference calc-0 cannot borrow its value, even though the value collides."""
+    from decimal import Decimal
+
+    from app.models.numeric import CalcResult, Operation
+
+    _mock_complete(monkeypatch, "NO\n0.9")
+    results = [_result("chunk-1", "Some prose that does not state the figure.")]
+    calc = CalcResult(operation=Operation.expression, value=Decimal("42"), expression="x")
+    ga = grounding.ground_answer(
+        "The unrelated metric is 42. [chunk-1]",  # collides with calc value, no ref
+        results,
+        calc_results=[calc],
+    )
+    assert ga.abstained is True
+    assert not ga.claims
+
+
+def test_grounding_calc_reference_all_numbers_accounted_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion: a correctly-referenced, value-matching calc-derived number whose
+    ONLY numeric literal is the calc value survives via the calculation citation."""
+    from decimal import Decimal
+
+    from app.models.numeric import CalcResult, Operation
+
+    _mock_complete(monkeypatch, "NO\n0.9")
+    results = [_result("chunk-1", "Revenue was 120 crore in FY23 and 100 crore in FY22.")]
+    calc = CalcResult(
+        operation=Operation.expression,
+        value=Decimal("20"),
+        expression="(120-100)/100*100",
+        unit="%",
+    )
+    ga = grounding.ground_answer(
+        "Revenue grew 20% year over year. [chunk-1] [calc-0]",
+        results,
+        calc_results=[calc],
+    )
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+    calc_cites = [c for c in ga.claims[0].citations if c.source_class == SourceClass.calculation]
+    assert calc_cites and calc_cites[0].chunk_id == "calc-0"
 
 
 # ── Support-response parsing edge cases ───────────────────────────────────────
