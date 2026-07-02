@@ -15,6 +15,10 @@ What is tracked
 - ``rhp_abstentions_total`` (counter) — requests whose answer abstained.
 - ``rhp_flagged_numeric_requests_total`` (counter) — requests with >=1 flagged
   numeric (a refused calculation).
+- ``rhp_retrieval_degraded_total`` (counter) — retrieval-tool calls that hit an
+  infra outage (Qdrant/BM25 unavailable) and degraded to an empty result. This
+  makes a masked backend outage observable, so an infra failure is not mistaken
+  for a clean not-in-document abstention.
 - ``rhp_citation_coverage_sum`` / ``rhp_citation_coverage_count`` — a summary of
   per-request citation coverage; the **rate** (mean) is derived as sum/count.
 - ``rhp_request_latency_ms`` (histogram) — latency distribution + sum/count.
@@ -70,6 +74,7 @@ class MetricsRegistry:
             self.request_errors_total = 0
             self.abstentions_total = 0
             self.flagged_numeric_requests_total = 0
+            self.retrieval_degraded_total = 0
             self.coverage_sum = 0.0
             self.coverage_count = 0
             self.latency_sum_ms = 0.0
@@ -107,6 +112,17 @@ class MetricsRegistry:
             for i, upper in enumerate(self._buckets):
                 if latency_ms <= upper:
                     self._latency_bucket_counts[i] += 1
+
+    def record_retrieval_degraded(self) -> None:
+        """Record one retrieval-tool call that degraded due to an infra outage.
+
+        Called when a retrieval tool (dense/BM25) catches a backend failure and
+        returns an empty, non-crashing result. Surfacing it as a distinct counter
+        keeps a masked outage observable instead of looking like a clean
+        not-in-document abstention.
+        """
+        with self._lock:
+            self.retrieval_degraded_total += 1
 
     # ── Derived rates ────────────────────────────────────────────────────────
 
@@ -171,6 +187,12 @@ class MetricsRegistry:
                 "counter",
                 "Total requests with at least one flagged (refused) numeric.",
                 self.flagged_numeric_requests_total,
+            )
+            metric(
+                "rhp_retrieval_degraded_total",
+                "counter",
+                "Total retrieval-tool calls that degraded due to a backend outage.",
+                self.retrieval_degraded_total,
             )
 
             # Citation-coverage summary (sum/count) → mean is the coverage rate.

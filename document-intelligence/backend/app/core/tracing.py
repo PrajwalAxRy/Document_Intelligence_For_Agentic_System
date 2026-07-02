@@ -38,6 +38,7 @@ from pydantic import BaseModel, Field
 
 from app.core.logging import get_logger
 from app.core.metrics import get_metrics
+from app.core.redaction import scrub
 from app.core.versioning import VersionManifest
 
 if TYPE_CHECKING:
@@ -115,16 +116,25 @@ class RequestTrace(BaseModel):
         return len(self.tool_calls)
 
     def log_fields(self) -> dict[str, object]:
-        """Flatten the trace into structlog kwargs (counts + provenance refs)."""
+        """Flatten the trace into structlog kwargs (counts + provenance refs).
+
+        Every string field that could carry model- or attacker-influenced text —
+        chunk ids, tool provenance summaries, and error strings — is routed
+        through :func:`app.core.redaction.scrub` before it leaves this process,
+        mirroring :meth:`app.core.audit.AuditEvent.log_fields`. The trace is
+        *designed* to hold only ids/counts/refs, but scrubbing is the
+        defense-in-depth that degrades a stray secret or raw-text field to a
+        fingerprint/preview rather than a confidentiality breach.
+        """
         return {
-            "request_id": self.request_id,
-            "endpoint": self.endpoint,
+            "request_id": scrub(self.request_id),
+            "endpoint": scrub(self.endpoint),
             "latency_ms": round(self.latency_ms, 2),
             "retrieval_hit_count": self.retrieval_hit_count,
-            "retrieval_chunks": [h.chunk_id for h in self.retrieval_hits],
+            "retrieval_chunks": [scrub(h.chunk_id) for h in self.retrieval_hits],
             "tool_call_count": self.tool_call_count,
             "tool_calls": [
-                {"tool": t.tool_name, "provenance": t.provenance_summary, "ok": t.ok}
+                {"tool": scrub(t.tool_name), "provenance": scrub(t.provenance_summary), "ok": t.ok}
                 for t in self.tool_calls
             ],
             "tokens_in": self.tokens_in,
@@ -135,10 +145,12 @@ class RequestTrace(BaseModel):
             "flagged_numeric_count": self.flagged_numeric_count,
             "budget_exceeded": self.budget_exceeded,
             "prompt_version": (
-                self.version_manifest.prompt_version if self.version_manifest else None
+                scrub(self.version_manifest.prompt_version) if self.version_manifest else None
             ),
-            "app_version": (self.version_manifest.app_version if self.version_manifest else None),
-            "error": self.error,
+            "app_version": (
+                scrub(self.version_manifest.app_version) if self.version_manifest else None
+            ),
+            "error": scrub(self.error) if self.error is not None else None,
         }
 
 

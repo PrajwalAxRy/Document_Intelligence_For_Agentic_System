@@ -330,9 +330,11 @@ def test_security_redact_secret_is_non_reversible_and_stable() -> None:
 
 def test_security_scrub_masks_credential_shapes_and_truncates_text() -> None:
     assert "sk-ABCDEFGH12345678" not in scrub("key is sk-ABCDEFGH12345678")
-    assert "Bearer" not in scrub("Authorization: Bearer tok-alice") or "tok-alice" not in scrub(
-        "Authorization: Bearer tok-alice"
-    )
+    # The bearer token itself MUST be gone (this is the leak that matters); assert
+    # it directly rather than behind an OR that could short-circuit past it.
+    scrubbed_bearer = scrub("Authorization: Bearer tok-alice")
+    assert "tok-alice" not in scrubbed_bearer
+    assert "Bearer tok-alice" not in scrubbed_bearer
     assert "tok-alice" not in scrub("api_key=tok-alice")
     long_text = "CONFIDENTIAL raw prospectus paragraph. " * 20
     scrubbed = scrub(long_text)

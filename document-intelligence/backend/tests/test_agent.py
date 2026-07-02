@@ -454,4 +454,66 @@ def test_config_defaults() -> None:
     assert cfg.web_search_enabled is False
     assert cfg.web_search_provider == "null"
     assert cfg.agent_max_tool_calls >= 1
+
+
+# ── search_semantic infra-degraded signal ─────────────────────────────────────
+
+
+def test_search_semantic_signals_degraded_on_backend_failure(
+    monkeypatch: pytest.MonkeyPatch, ctx: ToolContext
+) -> None:
+    """A backend outage must surface a degraded signal, not a clean empty result.
+
+    A misconfigured/unreachable Qdrant (wrong collection, auth) would otherwise
+    yield empty retrieval indistinguishable from a genuine not-in-document
+    result. The tool must degrade-don't-crash AND mark ``degraded=True`` and bump
+    the ``retrieval_degraded`` metric so the masked outage is observable.
+    """
+    from app.core.metrics import get_metrics
+    from app.retrieval import dense as dense_mod
+
+    get_metrics().reset()
+
+    def boom(*_args: object, **_kwargs: object) -> list:  # type: ignore[type-arg]
+        raise RuntimeError("qdrant: collection not found (misconfigured)")
+
+    monkeypatch.setattr(dense_mod, "dense_search", boom)
+
+    out = tools_mod.search_semantic(ctx, query="revenue")
+
+    assert out.ok is False
+    assert out.degraded is True  # distinct from a clean not-in-doc empty result
+    assert not out.results
+    assert get_metrics().retrieval_degraded_total == 1
+
+
+# ── Web-search provider: fail-fast when enabled + misconfigured ────────────────
+
+
+def test_get_web_search_provider_null_when_disabled() -> None:
+    """Web search DISABLED → the Null (no-op) provider is correct, even if the
+    provider name is otherwise unknown."""
+    cfg = get_settings().model_copy(
+        update={"web_search_enabled": False, "web_search_provider": "some-unknown"}
+    )
+    provider = tools_mod.get_web_search_provider(cfg)
+    assert isinstance(provider, tools_mod.NullWebSearchProvider)
+
+
+def test_get_web_search_provider_raises_on_unknown_when_enabled() -> None:
+    """Web search ENABLED + unknown provider → fail-fast, not a silent no-op."""
+    cfg = get_settings().model_copy(
+        update={"web_search_enabled": True, "web_search_provider": "brave-but-unwired"}
+    )
+    with pytest.raises(ValueError, match="brave-but-unwired"):
+        tools_mod.get_web_search_provider(cfg)
+
+
+def test_get_web_search_provider_null_name_when_enabled() -> None:
+    """Web search ENABLED but provider explicitly 'null' → Null provider (valid)."""
+    cfg = get_settings().model_copy(
+        update={"web_search_enabled": True, "web_search_provider": "null"}
+    )
+    provider = tools_mod.get_web_search_provider(cfg)
+    assert isinstance(provider, tools_mod.NullWebSearchProvider)
     assert cfg.hyde_enabled is False

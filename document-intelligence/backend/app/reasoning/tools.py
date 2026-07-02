@@ -35,6 +35,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
+from app.core.metrics import get_metrics
 from app.indexing.bm25 import BM25Index
 from app.models.chunks import Chunk, ChunkType
 from app.models.document import ParsedDocument, ParsedTable
@@ -94,14 +95,25 @@ def get_web_search_provider(settings: Settings | None = None) -> WebSearchProvid
     wired the same way the reranker is — a single config change plus an adapter
     satisfying :class:`WebSearchProvider`. Web search stays disabled unless
     ``web_search_enabled`` is explicitly turned on.
+
+    Fail-fast when misconfigured: if web search is ENABLED but the configured
+    provider name is unknown/unimplemented, this raises rather than silently
+    returning the null (no-op) provider. A silent no-op would look identical to a
+    genuine "the web had nothing", masking a config error. When web search is
+    DISABLED, the null provider is the correct, intended behaviour.
     """
     cfg = settings or get_settings()
-    if not cfg.web_search_enabled or cfg.web_search_provider == "null":
+    if not cfg.web_search_enabled:
         return NullWebSearchProvider()
-    # No non-null provider adapter ships yet; fall back to null rather than
-    # crashing so the agent degrades gracefully.
-    log.warning("web_search_provider_unknown", provider=cfg.web_search_provider)
-    return NullWebSearchProvider()
+    if cfg.web_search_provider == "null":
+        return NullWebSearchProvider()
+    # Web search is enabled but no adapter matches the configured provider name.
+    # Fail loudly so the misconfiguration is caught, not masked as empty results.
+    raise ValueError(
+        "web_search_enabled=True but web_search_provider="
+        f"{cfg.web_search_provider!r} is unknown/unimplemented. Configure a "
+        "supported provider (currently only 'null') or disable web search."
+    )
 
 
 # ── Tool context + output ──────────────────────────────────────────────────────
@@ -146,6 +158,12 @@ class ToolOutput:
     provenance_summary: str = ""
     ok: bool = True
     error: str | None = None
+    # Distinguishes an INFRA OUTAGE (backend unreachable/misconfigured) from a
+    # clean not-in-document result. An empty ``results`` with ``degraded=True``
+    # means retrieval could not run — the agent must NOT read that as "the
+    # document does not contain this" and must not treat it as a confident
+    # abstention signal.
+    degraded: bool = False
 
 
 # ── Rendering helpers ─────────────────────────────────────────────────────────
@@ -189,13 +207,27 @@ def search_semantic(ctx: ToolContext, *, query: str, top_k: int = 8) -> ToolOutp
             settings=ctx.settings,
             client=ctx.qdrant_client,
         )
-    except Exception as exc:  # Qdrant unavailable / no index — degrade, don't crash.
-        log.warning("search_semantic_failed", error=str(exc))
+    except Exception as exc:  # Qdrant unavailable / misconfigured — degrade, don't crash.
+        # An infra outage here (wrong collection, auth failure, unreachable
+        # Qdrant) would otherwise masquerade as an empty, not-in-document result
+        # and thus as a clean abstention. Surface it as an explicit degraded
+        # signal — on the ToolOutput, in the metrics registry, and at warning with
+        # the error CLASS — so a masked outage is observable, not silent.
+        get_metrics().record_retrieval_degraded()
+        log.warning(
+            "search_semantic_degraded",
+            error_class=type(exc).__name__,
+            error=str(exc),
+        )
         return ToolOutput(
-            text="Semantic search is unavailable (no vector index).",
-            provenance_summary="unavailable",
+            text=(
+                "Semantic search is temporarily unavailable (retrieval backend "
+                "degraded); this is NOT evidence that the document lacks the answer."
+            ),
+            provenance_summary="degraded",
             ok=False,
             error=str(exc),
+            degraded=True,
         )
     return ToolOutput(
         results=results,

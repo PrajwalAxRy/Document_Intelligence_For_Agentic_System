@@ -26,8 +26,11 @@ from app.core.alerting import (
     evaluate_citation_coverage_alert,
 )
 from app.core.metrics import MetricsRegistry, get_metrics
+from app.core.redaction import REDACTED
 from app.core.tracing import (
     RequestTrace,
+    RetrievalHit,
+    TracedToolCall,
     count_flagged_numerics,
     request_trace,
     trace_from_agent_answer,
@@ -209,6 +212,34 @@ def test_observability_trace_context_manager_records_error() -> None:
 def test_observability_flagged_numeric_count_from_tool_trace() -> None:
     assert count_flagged_numerics(_flagged_numeric_answer()) == 1
     assert count_flagged_numerics(_grounded_answer()) == 0
+
+
+def test_observability_trace_log_fields_are_scrubbed() -> None:
+    """A would-be-secret / raw-text string in a trace field is scrubbed on emit.
+
+    Defense-in-depth: even though a trace is designed to hold only ids/refs, a
+    stray credential-shaped or over-long value in a tool provenance summary,
+    chunk id, or error string must degrade to a redacted/truncated preview — not
+    reach the log verbatim (mirrors AuditEvent.log_fields).
+    """
+    trace = RequestTrace(endpoint="chat")
+    trace.tool_calls = [
+        TracedToolCall(
+            tool_name="calculate",
+            provenance_summary="Authorization: Bearer tok-should-not-leak",
+            ok=True,
+        )
+    ]
+    trace.retrieval_hits = [RetrievalHit(chunk_id="api_key=secret-chunk-token")]
+    trace.error = "boom sk-ABCDEFGH12345678 leaked"
+
+    fields = trace.log_fields()
+
+    prov = fields["tool_calls"][0]["provenance"]  # type: ignore[index]
+    assert "tok-should-not-leak" not in prov
+    assert REDACTED in prov
+    assert "secret-chunk-token" not in fields["retrieval_chunks"][0]  # type: ignore[index]
+    assert "sk-ABCDEFGH12345678" not in fields["error"]  # type: ignore[operator]
 
 
 def test_observability_abstention_has_full_coverage() -> None:

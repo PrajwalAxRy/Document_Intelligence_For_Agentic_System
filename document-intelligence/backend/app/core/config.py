@@ -1,3 +1,19 @@
+"""Application settings — the single, validated source of runtime configuration.
+
+All tunables (LLM/embedding/parser providers and keys, retrieval + judge + agent
+knobs, caching, security/auth, and feature flags) live on one Pydantic-settings
+:class:`Settings` model, loaded from the environment / ``.env`` and cached via
+:func:`get_settings`. A ``model_validator`` enforces cross-field invariants
+(required provider key present; the dev auth bypass refused outside development).
+
+Feature-flag defaults are safety-critical and asserted by the config tests:
+``hyde_enabled`` is OFF by default (HyDE fabricates numbers on financial docs),
+``web_search_enabled`` is OFF (web facts are a distinct source class, never a
+silent override), and ``auth_enabled`` is ON (RHPs are confidential).
+"""
+
+from __future__ import annotations
+
 from enum import StrEnum
 from functools import lru_cache
 
@@ -157,7 +173,7 @@ class Settings(BaseSettings):
     environment: str = "development"
 
     @model_validator(mode="after")
-    def _check_required_keys(self) -> "Settings":
+    def _check_required_keys(self) -> Settings:
         provider = self.llm_provider
         if provider == LLMProvider.anthropic and not self.anthropic_api_key:
             raise ValueError(
