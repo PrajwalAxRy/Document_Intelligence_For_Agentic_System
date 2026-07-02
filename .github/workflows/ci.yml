@@ -47,3 +47,33 @@ jobs:
       - name: Run tests
         working-directory: document-intelligence/backend
         run: uv run pytest
+
+  frontend:
+    name: Frontend build, test & lint
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: document-intelligence/frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: document-intelligence/frontend
+        run: npm ci
+
+      - name: Lint (eslint)
+        working-directory: document-intelligence/frontend
+        run: npm run lint
+
+      - name: Build
+        working-directory: document-intelligence/frontend
+        run: npm run build
+
+      - name: Test (vitest)
+        working-directory: document-intelligence/frontend
+        run: npm test

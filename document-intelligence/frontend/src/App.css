@@ -1,0 +1,386 @@
+.app {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 1rem 1.5rem 3rem;
+}
+
+.app-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--color-border);
+  padding-bottom: 0.75rem;
+  margin-bottom: 1rem;
+}
+
+.app-header h1 {
+  font-size: 1.25rem;
+  margin: 0;
+}
+
+.app-tabs {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.app-tabs button {
+  border: 1px solid var(--color-border);
+  background: var(--color-surface);
+  padding: 0.4rem 1rem;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 0.9rem;
+}
+
+.app-tabs button.active {
+  background: var(--color-accent);
+  color: #fff;
+  border-color: var(--color-accent);
+}
+
+.app-body {
+  display: flex;
+  gap: 1.5rem;
+  align-items: flex-start;
+}
+
+.app-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.app-status {
+  color: var(--color-muted);
+  padding: 2rem 0;
+}
+
+/* ── Source-class badges (document vs web — must be visually distinct) ── */
+
+.source-badge {
+  display: inline-block;
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  padding: 0.1rem 0.4rem;
+  border-radius: 4px;
+  margin: 0 0.25rem;
+}
+
+.source-badge.source-document,
+.source-document > .source-badge {
+  color: var(--color-document);
+  background: var(--color-document-bg);
+  border: 1px solid var(--color-document);
+}
+
+.source-badge.source-web,
+.source-web > .source-badge {
+  color: var(--color-web);
+  background: var(--color-web-bg);
+  border: 1px solid var(--color-web);
+}
+
+/* ── Summary view ── */
+
+.summary-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.coverage-indicator {
+  font-size: 0.85rem;
+  padding: 0.25rem 0.6rem;
+  border-radius: 999px;
+  font-weight: 600;
+}
+
+.coverage-high {
+  color: var(--color-document);
+  background: var(--color-document-bg);
+}
+
+.coverage-medium {
+  color: var(--color-web);
+  background: var(--color-web-bg);
+}
+
+.coverage-low {
+  color: #a11;
+  background: #fbe6e6;
+}
+
+.summary-claims ul,
+.summary-section ul {
+  list-style: none;
+  padding: 0;
+}
+
+.cited-claim {
+  margin: 0.4rem 0;
+}
+
+.claim-citation {
+  margin-left: 0.5rem;
+  font-size: 0.8rem;
+  border: 1px solid var(--color-document);
+  background: var(--color-document-bg);
+  color: var(--color-document);
+  border-radius: 4px;
+  padding: 0.05rem 0.4rem;
+  cursor: pointer;
+}
+
+/* ── Chat view ── */
+
+.chat-view {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.chat-transcript {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-height: 200px;
+}
+
+.chat-turn {
+  max-width: 80%;
+}
+
+.chat-user {
+  align-self: flex-end;
+  text-align: right;
+}
+
+.chat-assistant {
+  align-self: flex-start;
+}
+
+.chat-bubble {
+  display: inline-block;
+  padding: 0.5rem 0.75rem;
+  border-radius: 10px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  margin: 0;
+}
+
+.chat-user .chat-bubble {
+  background: var(--color-accent);
+  color: #fff;
+  border-color: var(--color-accent);
+}
+
+.stream-cursor {
+  animation: blink 1s steps(2, start) infinite;
+}
+
+@keyframes blink {
+  to {
+    visibility: hidden;
+  }
+}
+
+/* Abstention is a first-class, distinct (non-error) state. */
+.chat-abstention {
+  border-left: 4px solid var(--color-abstain);
+  background: var(--color-abstain-bg);
+  padding: 0.5rem 0.75rem;
+  border-radius: 8px;
+}
+
+.abstention-badge {
+  display: inline-block;
+  font-weight: 700;
+  color: var(--color-abstain);
+  margin-bottom: 0.25rem;
+}
+
+.abstention-note {
+  font-size: 0.8rem;
+  color: var(--color-muted);
+  margin: 0.25rem 0 0;
+}
+
+.chat-error {
+  color: #a11;
+}
+
+.budget-warning {
+  font-size: 0.8rem;
+  color: var(--color-web);
+}
+
+.source-class-summary {
+  font-size: 0.8rem;
+  color: var(--color-muted);
+  margin: 0.4rem 0 0.2rem;
+}
+
+.citation-list {
+  list-style: none;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0.3rem 0 0;
+}
+
+.citation-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  cursor: pointer;
+  border-radius: 6px;
+  padding: 0.2rem 0.5rem;
+  font-size: 0.8rem;
+  background: var(--color-surface);
+}
+
+.citation-chip.source-document {
+  border: 1px solid var(--color-document);
+}
+
+.citation-chip.source-web {
+  border: 1px solid var(--color-web);
+}
+
+.citation-locator {
+  color: var(--color-muted);
+}
+
+.chat-input {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.chat-input input {
+  flex: 1;
+  padding: 0.5rem;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+}
+
+.chat-input button {
+  padding: 0.5rem 1.2rem;
+  border: none;
+  border-radius: 6px;
+  background: var(--color-accent);
+  color: #fff;
+  cursor: pointer;
+}
+
+.chat-input button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ── Citation viewer ── */
+
+.citation-viewer {
+  flex: 0 0 340px;
+  position: sticky;
+  top: 1rem;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 1rem;
+  max-height: 80vh;
+  overflow: auto;
+}
+
+.citation-viewer.source-document {
+  border-top: 4px solid var(--color-document);
+}
+
+.citation-viewer.source-web {
+  border-top: 4px solid var(--color-web);
+}
+
+.viewer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 0.5rem;
+}
+
+.viewer-close {
+  border: none;
+  background: none;
+  font-size: 1.3rem;
+  cursor: pointer;
+  line-height: 1;
+}
+
+.viewer-status,
+.viewer-note {
+  color: var(--color-muted);
+  font-size: 0.85rem;
+}
+
+.viewer-error {
+  color: #a11;
+}
+
+.source-meta {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.2rem 0.75rem;
+  font-size: 0.85rem;
+  margin: 0.25rem 0 0.75rem;
+}
+
+.source-meta dt {
+  color: var(--color-muted);
+  font-weight: 600;
+}
+
+.source-meta dd {
+  margin: 0;
+}
+
+.viewer-excerpt {
+  border-left: 3px solid var(--color-border);
+  margin: 0.5rem 0;
+  padding: 0.25rem 0.75rem;
+  color: var(--color-text);
+  font-style: italic;
+}
+
+.page-image-wrap {
+  position: relative;
+  display: inline-block;
+}
+
+.page-image {
+  max-width: 100%;
+  display: block;
+}
+
+.bbox-highlight {
+  position: absolute;
+  border: 2px solid var(--color-accent);
+  background: rgba(47, 95, 208, 0.15);
+  pointer-events: none;
+}
+
+.bbox-placeholder {
+  border: 1px dashed var(--color-border);
+  border-radius: 6px;
+  padding: 0.75rem;
+}
+
+.bbox-coords {
+  font-family: monospace;
+  font-size: 0.75rem;
+  color: var(--color-muted);
+}
+
+.web-source-link {
+  color: var(--color-web);
+  word-break: break-all;
+}

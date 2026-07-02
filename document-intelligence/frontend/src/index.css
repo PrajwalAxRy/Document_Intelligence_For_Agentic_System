@@ -1,0 +1,30 @@
+:root {
+  --color-bg: #f7f8fa;
+  --color-surface: #ffffff;
+  --color-border: #d9dde3;
+  --color-text: #1c2430;
+  --color-muted: #5c6672;
+  --color-accent: #2f5fd0;
+
+  /* Document vs web source colours — the visual distinction is load-bearing. */
+  --color-document: #1f7a4d;
+  --color-document-bg: #e6f4ec;
+  --color-web: #9a5b00;
+  --color-web-bg: #fdf1df;
+
+  --color-abstain: #6b4fb0;
+  --color-abstain-bg: #efeaf9;
+
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: var(--color-text);
+  line-height: 1.5;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--color-bg);
+}
