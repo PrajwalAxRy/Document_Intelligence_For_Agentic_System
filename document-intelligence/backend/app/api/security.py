@@ -278,6 +278,40 @@ def authorize_document(
         )
 
 
+def authorize_role(
+    principal: Principal,
+    role: str,
+    *,
+    audit: AuditStore,
+    endpoint: str,
+    action: AuditAction,
+) -> None:
+    """Enforce that the principal holds a required role, auditing both outcomes.
+
+    Deny-by-default: unless the principal holds ``role`` (or is an admin), raise
+    **403**. Used by the human-in-the-loop review routes so only a reviewer (or
+    admin) can act on the review queue. Every outcome — allow or deny — is written
+    to the audit log (who / endpoint / action / outcome), never a token.
+    """
+    allowed = principal.is_admin or role in principal.roles
+    emit_audit(
+        audit,
+        AuditEvent(
+            principal_id=principal.principal_id,
+            endpoint=endpoint,
+            action=action,
+            outcome=AuditOutcome.allowed if allowed else AuditOutcome.denied,
+            reason=None if allowed else "missing_role",
+        ),
+    )
+    if not allowed:
+        raise APIError(
+            403,
+            "forbidden",
+            f"Principal {principal.principal_id!r} lacks required role {role!r}.",
+        )
+
+
 class ScopedDocumentStore:
     """A :class:`~app.ingestion.store.DocumentStore` view limited to a principal's scope.
 
@@ -345,6 +379,7 @@ __all__ = [
     "get_current_principal",
     "CurrentPrincipal",
     "authorize_document",
+    "authorize_role",
     "authorized_doc_ids",
     "ScopedDocumentStore",
 ]

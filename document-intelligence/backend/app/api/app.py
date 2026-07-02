@@ -14,7 +14,7 @@ from typing import Annotated
 from fastapi import Depends, FastAPI, Request, Response
 
 from app.api.errors import register_exception_handlers
-from app.api.routers import chat, documents, sessions, sources
+from app.api.routers import chat, documents, review, sessions, sources
 from app.api.security import (
     Principal,
     get_audit_store,
@@ -100,6 +100,7 @@ def create_app() -> FastAPI:
     app.include_router(chat.router)
     app.include_router(sessions.router)
     app.include_router(sources.router)
+    app.include_router(review.router)
 
     return app
 

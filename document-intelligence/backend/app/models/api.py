@@ -194,6 +194,101 @@ class SourceResponse(BaseModel):
     url: str | None = None
 
 
+# ── Human-in-the-loop review (Milestone 7.4) ────────────────────────────────────
+
+
+class ReviewSpanModel(BaseModel):
+    """An inline, resolvable source span on a review item (one-click verify).
+
+    Mirrors a citation's provenance so a reviewer can jump from the queued item
+    straight to the exact page/section/bbox (or URL for a web fact). ``source_class``
+    keeps web-sourced spans a visibly distinct class.
+    """
+
+    chunk_id: str | None = None
+    source_class: str = "document"
+    page: int | None = None
+    section: str | None = None
+    excerpt: str | None = None
+    bbox: list[float] | None = None
+    url: str | None = None
+
+
+class EnqueueReviewRequest(BaseModel):
+    """Route an answer/summary into the review queue.
+
+    The body is the answer as it would be shown to an analyst: the originating
+    question/context, the answer text, and the citations' source spans (so the
+    reviewer can verify it). ``category`` is optional — omitted, it is inferred
+    best-effort at enqueue and can be corrected on decision.
+    """
+
+    question: str = Field(
+        min_length=1, description="Originating question or summary title/context."
+    )
+    answer: str = Field(min_length=1, description="The answer/summary text to review.")
+    kind: str = Field(default="answer", description="'answer' or 'summary'.")
+    spans: list[ReviewSpanModel] = Field(default_factory=list)
+    category: str | None = Field(default=None, description="Optional golden category override.")
+    abstained: bool = False
+    doc_version: str | None = None
+
+
+class ReviewItemResponse(BaseModel):
+    """A review item projected to the wire, WITH inline source spans.
+
+    The spans are always included so a reviewer client can render one-click
+    verification links against the source without a second round-trip.
+    """
+
+    id: str
+    kind: str
+    question: str
+    answer: str
+    spans: list[ReviewSpanModel] = Field(default_factory=list)
+    category: str
+    abstained: bool = False
+    doc_version: str | None = None
+    status: str
+    reviewer_id: str | None = None
+    decision: str | None = None
+    rationale: str | None = None
+    edited_answer: str | None = None
+    edited_spans: list[ReviewSpanModel] | None = None
+
+
+class ReviewQueueResponse(BaseModel):
+    """The review queue: items with inline source spans for verification."""
+
+    items: list[ReviewItemResponse] = Field(default_factory=list)
+
+
+class ReviewDecisionRequest(BaseModel):
+    """A reviewer's decision on a queued item.
+
+    On ``edit`` the ``edited_answer`` (and optionally ``edited_spans``) supersede
+    the original for the golden-set label. ``category`` optionally corrects the
+    inferred golden category. ``rationale`` records why an edit/rejection was made.
+    """
+
+    decision: str = Field(description="'approve', 'edit', or 'reject'.")
+    edited_answer: str | None = None
+    edited_spans: list[ReviewSpanModel] | None = None
+    category: str | None = None
+    rationale: str | None = None
+
+
+class ReviewDecisionResponse(BaseModel):
+    """Outcome of a decision: the updated item + the appended golden label (if any)."""
+
+    item: ReviewItemResponse
+    golden_item_id: str | None = Field(
+        default=None,
+        description="Id of the golden label appended on approve/edit (null on reject).",
+    )
+    golden_appended: bool = False
+
+
 # ── Errors ────────────────────────────────────────────────────────────────────
 
 
@@ -220,5 +315,11 @@ __all__ = [
     "SessionHistoryResponse",
     "SessionChatRequest",
     "SourceResponse",
+    "ReviewSpanModel",
+    "EnqueueReviewRequest",
+    "ReviewItemResponse",
+    "ReviewQueueResponse",
+    "ReviewDecisionRequest",
+    "ReviewDecisionResponse",
     "ErrorResponse",
 ]

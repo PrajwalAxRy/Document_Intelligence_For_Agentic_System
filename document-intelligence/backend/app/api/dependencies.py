@@ -23,6 +23,7 @@ from app.models.chunks import Chunk
 from app.models.conversation import Message
 from app.models.grounding import Citation, SourceClass
 from app.models.summaries import ExecutiveSummary
+from app.reasoning.review import GoldenAppendTarget, ReviewStore
 
 
 @lru_cache(maxsize=1)
@@ -277,6 +278,43 @@ def get_citation_resolver() -> CitationResolver:
     return _default_citation_resolver
 
 
+# ── Human-in-the-loop review (Milestone 7.4) ────────────────────────────────────
+#
+# The review store holds queued items; the golden target is where approved/edited
+# labels are appended. Both are process-wide singletons (like the document /
+# conversation / audit stores) and are overridden in tests with an in-memory store
+# and a tmp-path golden target so the suite never mutates the committed golden
+# file. A Postgres-backed review store and golden target are the infra swaps.
+
+
+@lru_cache(maxsize=1)
+def _default_review_store() -> ReviewStore:
+    from app.reasoning.review import InMemoryReviewStore
+
+    return InMemoryReviewStore()
+
+
+def get_review_store() -> ReviewStore:
+    """Provide the review-item store. Overridden in tests with an in-memory store."""
+    return _default_review_store()
+
+
+@lru_cache(maxsize=1)
+def _default_golden_target() -> GoldenAppendTarget:
+    from pathlib import Path
+
+    from app.core.config import get_settings
+    from app.reasoning.review import JsonFileGoldenAppendTarget
+
+    settings = get_settings()
+    return JsonFileGoldenAppendTarget(Path(settings.reviewed_golden_path))
+
+
+def get_golden_target() -> GoldenAppendTarget:
+    """Provide the golden-append target. Overridden in tests with a tmp-path target."""
+    return _default_golden_target()
+
+
 __all__ = [
     "AgentRunner",
     "SessionAgentRunner",
@@ -288,4 +326,6 @@ __all__ = [
     "get_session_agent_runner",
     "get_summary_builder",
     "get_citation_resolver",
+    "get_review_store",
+    "get_golden_target",
 ]

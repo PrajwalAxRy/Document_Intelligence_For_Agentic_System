@@ -126,6 +126,17 @@ class Settings(BaseSettings):
     # instead firewall it at the network layer. Flip on to require a bearer token.
     metrics_require_auth: bool = False
 
+    # --- Human-in-the-loop review (Milestone 7.4) ---
+    # Role a principal must hold to act on the review queue (list/approve/edit/
+    # reject). Deny-by-default: a principal lacking this role gets 403 on every
+    # review route. Admins are always authorized.
+    reviewer_role: str = "reviewer"
+    # Target file for reviewer-approved/edited GOLDEN labels. Kept DISTINCT from
+    # the signed-off seed set (``eval/golden/seed_v0.2.json``) so the review loop
+    # never mutates the seed; appends land in their own reviewed golden file. A
+    # Postgres-backed golden target is the infra swap (GoldenAppendTarget protocol).
+    reviewed_golden_path: str = "eval/golden/reviewed_appends.json"
+
     # --- Feature flags ---
     hyde_enabled: bool = False  # off by default — fabricates numbers on financial docs
 

@@ -49,6 +49,10 @@ class AuditAction(StrEnum):
     session_chat = "session_chat"
     resolve_source = "resolve_source"
     authenticate = "authenticate"
+    review_enqueue = "review_enqueue"
+    review_list = "review_list"
+    review_view = "review_view"
+    review_decision = "review_decision"
 
 
 def _utcnow() -> datetime:
