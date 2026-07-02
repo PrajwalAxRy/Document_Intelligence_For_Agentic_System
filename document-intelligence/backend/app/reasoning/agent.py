@@ -34,6 +34,7 @@ tests drive the whole loop deterministically by monkeypatching those.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from app.core import llm
@@ -42,6 +43,7 @@ from app.core.logging import get_logger
 from app.core.versioning import build_version_manifest
 from app.models.agent import AgentAnswer, ToolCallRecord
 from app.models.grounding import Citation, GroundedAnswer, SourceClass
+from app.models.numeric import CalcResult, TableAnswer
 from app.models.retrieval import SearchResult
 from app.reasoning import grounding
 from app.reasoning.tools import (
@@ -73,8 +75,9 @@ Rules you MUST follow:
   for values read from a table). Emitting a computed number without the calculator
   is forbidden.
 - Web search is a SEPARATE source class. It must NEVER override a document fact.
-  If the web contradicts the document, the document is authoritative; label any
-  web-sourced statement as coming from the web.
+  If the web contradicts the document, the document is authoritative. Only if you
+  actually use a web fact, reference it with its [web-N] marker so it is cited;
+  web facts you merely consulted must NOT be cited.
 - If the document does not support an answer, say you don't know. Abstaining is a
   valid, preferred outcome over guessing.
 
@@ -112,6 +115,29 @@ def _tool_result_message(name: str, output: ToolOutput) -> dict[str, str]:
     return {"role": "user", "content": f"[tool:{name} result]\n{body}"}
 
 
+def _collect_calc(output: ToolOutput, sink: list[CalcResult]) -> None:
+    """Capture the deterministic CalcResult(s) a calculator tool produced.
+
+    The ``calculate`` tool yields a :class:`CalcResult`; ``calculate_from_table``
+    yields a :class:`TableAnswer` that carries its own ``calc`` (for computed
+    values) or a bare looked-up value. We collect every non-flagged CalcResult so
+    the grounding layer can admit a referenced computed figure via its calculation
+    provenance. Flagged/abstained results are never collected — an unsafe figure
+    must not become admissible.
+    """
+    calc = output.calc
+    if calc is None:
+        return
+    if isinstance(calc, CalcResult):
+        if not calc.is_flagged:
+            sink.append(calc)
+    elif isinstance(calc, TableAnswer):
+        if calc.abstained or calc.is_flagged:
+            return
+        if calc.calc is not None and not calc.calc.is_flagged:
+            sink.append(calc.calc)
+
+
 def _dedupe_results(results: list[SearchResult]) -> list[SearchResult]:
     seen: set[str] = set()
     unique: list[SearchResult] = []
@@ -126,26 +152,41 @@ def _doc_chunk_ids(results: list[SearchResult]) -> set[str]:
     return {r.chunk_id for r in results}
 
 
+# A [web-N] marker the model may carry into its answer to *reference* web fact N.
+_WEB_MARKER_RE = re.compile(r"\[web-(\d+)\]")
+
+
+def _referenced_web_indices(answer_text: str) -> set[int]:
+    """Indices of web results the model actually referenced via a [web-N] marker."""
+    return {int(m.group(1)) for m in _WEB_MARKER_RE.finditer(answer_text)}
+
+
 def _attach_web_citations(
     grounded: GroundedAnswer,
     web_results: list[WebResult],
+    answer_text: str,
 ) -> list[Citation]:
     """Collect all citations, keeping web facts as a distinct, non-overriding class.
 
-    Document citations come first (authoritative); web citations are appended as
-    ``source_class=web`` supplementary context. Web items never replace or mutate a
-    document citation — precedence is structural, not stylistic.
+    Document (and calculation) citations come first (authoritative); web citations
+    are appended as ``source_class=web`` supplementary context, and ONLY for web
+    results the model actually referenced via a ``[web-N]`` marker that survived
+    into the answer. Web hits that were merely consulted are not stapled on as
+    citations. Web items never replace or mutate a document citation — precedence
+    is structural, not stylistic.
     """
     citations: list[Citation] = []
     for claim in grounded.claims:
         citations.extend(claim.citations)
     # Only surface web citations when there is a grounded document answer to
-    # supplement, and only if the model actually consulted the web. This keeps web
-    # facts strictly supplementary — they can never stand in for a missing document
-    # answer nor override one.
+    # supplement, and only for the web facts the model explicitly referenced. This
+    # keeps web facts strictly supplementary — they can never stand in for a missing
+    # document answer, override one, nor be over-attached when merely consulted.
     if not grounded.abstained and web_results:
+        referenced = _referenced_web_indices(answer_text)
         for i, wr in enumerate(web_results):
-            citations.append(web_citation(wr, i))
+            if i in referenced:
+                citations.append(web_citation(wr, i))
     return citations
 
 
@@ -183,6 +224,7 @@ def run_agent(
 
     doc_results: list[SearchResult] = []
     web_results: list[WebResult] = []
+    calc_results: list[CalcResult] = []
     trace: list[ToolCallRecord] = []
     tool_calls_used = 0
     budget_exceeded = False
@@ -229,6 +271,7 @@ def run_agent(
 
         doc_results.extend(output.results)
         web_results.extend(output.web_results)
+        _collect_calc(output, calc_results)
 
         # Append the model's own tool-call turn and our result so the transcript
         # stays coherent for the next round.
@@ -242,8 +285,10 @@ def run_agent(
     if final_text is None:
         final_text = _compose_fallback(question, doc_results, sys_prompt, model, cfg)
 
-    grounded = grounding.ground_answer(final_text, doc_results, request=question)
-    citations = _attach_web_citations(grounded, web_results)
+    grounded = grounding.ground_answer(
+        final_text, doc_results, request=question, calc_results=calc_results
+    )
+    citations = _attach_web_citations(grounded, web_results, final_text)
 
     log.info(
         "agent_done",
@@ -253,6 +298,7 @@ def run_agent(
         abstained=grounded.abstained,
         doc_citations=sum(1 for c in citations if c.source_class == SourceClass.document),
         web_citations=sum(1 for c in citations if c.source_class == SourceClass.web),
+        calc_citations=sum(1 for c in citations if c.source_class == SourceClass.calculation),
     )
 
     return AgentAnswer(

@@ -119,15 +119,49 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text.strip().lower())
 
 
+# Numeric tokens: integers/decimals with optional thousands separators, percent
+# signs, or currency-magnitude suffixes are handled via digit extraction. We
+# compare the SET of numeric literals, so a changed figure (920 vs 120) fails.
+_NUMBER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
+
+
+def _numeric_tokens(text: str) -> set[str]:
+    """Extract the set of numeric literals from ``text`` (thousands-separator free).
+
+    ``"Revenue was 1,200.00 crore"`` → ``{"1200.00"}``. Used to enforce exact
+    numeric fidelity: a composed claim may only be accepted by a source claim that
+    contains the SAME figures.
+    """
+    return {m.group().replace(",", "") for m in _NUMBER_RE.finditer(text)}
+
+
+def _numeric_fidelity_ok(claim: CitedClaim, src: CitedClaim) -> bool:
+    """Every numeric literal in the composed claim must appear in the source claim.
+
+    Fail-closed on figures: if the composed claim introduces or alters a number
+    that the supporting source claim does not contain, the match is rejected. A
+    claim with no numbers is unaffected by this gate.
+    """
+    claim_nums = _numeric_tokens(claim.text)
+    if not claim_nums:
+        return True
+    src_nums = _numeric_tokens(src.text)
+    return claim_nums <= src_nums
+
+
 def _supported_by_pool(claim: CitedClaim, pool: list[CitedClaim]) -> bool:
     """Faithfulness check: is this claim traceable to an underlying summary claim?
 
     Deterministic and fail-closed. A composed claim is accepted only if some
     underlying (section/chapter) claim overlaps it substantially — either an
-    exact match, a containment relationship, or a strong token overlap on the
-    *same* cited page/section. Anything else is treated as an unsupported
-    (possibly fabricated) claim and dropped. This mirrors the grounding layer's
-    discipline: we never keep a claim we cannot trace to source.
+    exact match, a containment relationship, or a strong token overlap — AND that
+    same source claim carries every numeric literal the composed claim asserts.
+    The numeric-fidelity gate is what stops a high-overlap fabrication like
+    "Revenue was 920 crore" from being accepted against "Revenue was 120 crore":
+    lexical overlap alone (0.83 here) is not enough when a figure has changed.
+    Anything else is treated as an unsupported (possibly fabricated) claim and
+    dropped. This mirrors the grounding layer's discipline: we never keep a claim
+    we cannot trace to source.
     """
     claim_norm = _normalize(claim.text)
     if not claim_norm:
@@ -137,13 +171,14 @@ def _supported_by_pool(claim: CitedClaim, pool: list[CitedClaim]) -> bool:
         src_norm = _normalize(src.text)
         if not src_norm:
             continue
-        if claim_norm == src_norm or claim_norm in src_norm or src_norm in claim_norm:
-            return True
-        src_tokens = set(src_norm.split())
-        if not claim_tokens:
-            continue
-        overlap = len(claim_tokens & src_tokens) / len(claim_tokens)
-        if overlap >= 0.6:
+        lexically_matches = (
+            claim_norm == src_norm or claim_norm in src_norm or src_norm in claim_norm
+        )
+        if not lexically_matches and claim_tokens:
+            overlap = len(claim_tokens & set(src_norm.split())) / len(claim_tokens)
+            lexically_matches = overlap >= 0.6
+        # A lexical match is only trustworthy if the figures also match exactly.
+        if lexically_matches and _numeric_fidelity_ok(claim, src):
             return True
     return False
 

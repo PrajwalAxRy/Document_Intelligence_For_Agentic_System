@@ -212,6 +212,72 @@ def test_summarization_unsupported_claim_dropped(
     assert "dividend" not in " ".join(kept)
 
 
+# ── Numeric fidelity: a changed figure is dropped despite high lexical overlap ─
+
+
+def test_summarization_altered_number_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A composed claim that keeps the source wording but ALTERS the figure
+    ("Revenue was 920 crore" vs the source "…100 crore in FY23") must be dropped
+    on numeric fidelity, even though lexical token overlap is high."""
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Revenue.",
+                "cited_claims": [
+                    # Same shape as the source claim, but the number is wrong.
+                    {
+                        "text": "Total revenue was 920 crore in FY23.",
+                        "page": 42,
+                        "section": "Financial Information",
+                    },
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(_store())
+
+    kept = {c.text for c in exec_summary.cited_claims}
+    dropped = {c.text for c in exec_summary.dropped_claims}
+    assert "Total revenue was 920 crore in FY23." not in kept
+    assert "Total revenue was 920 crore in FY23." in dropped
+    # No survivors → coverage is vacuously 1.0 but nothing fabricated survived.
+    assert not kept
+
+
+def test_summarization_correct_number_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion: the faithfully-copied figure ("100 crore") still survives — the
+    numeric gate is not refusing all numbers, only altered ones."""
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Revenue.",
+                "cited_claims": [
+                    {
+                        "text": "Total revenue was 100 crore in FY23.",
+                        "page": 42,
+                        "section": "Financial Information",
+                    },
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(_store())
+    assert "Total revenue was 100 crore in FY23." in {c.text for c in exec_summary.cited_claims}
+    assert not exec_summary.dropped_claims
+
+
 # ── Provenance: an uncited claim (no page/section) is dropped ─────────────────
 
 

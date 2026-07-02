@@ -19,22 +19,29 @@ source span. These types capture that contract:
 
 from __future__ import annotations
 
+from decimal import Decimal
 from enum import StrEnum
 
 from pydantic import BaseModel, Field
+
+from app.models.numeric import CellProvenance
 
 
 class SourceClass(StrEnum):
     """Provenance class of a citation.
 
-    Document facts and web-sourced facts are distinct citation classes; web facts
-    must never silently override document facts. Only ``document`` is wired now;
-    ``web`` exists so the grounding model is forward-compatible with the
-    web-search milestone.
+    Document facts, web-sourced facts, and deterministically-calculated values are
+    distinct citation classes. Web facts must never silently override document
+    facts. A ``calculation`` citation carries the exact expression/operands/result
+    (plus any source-cell provenance) so a computed number is accepted **via its
+    calculator provenance**, never via lexical entailment against a prose span —
+    this is what lets a correctly-calculated figure survive while a free-hand
+    number with no calc provenance and no supporting span is still dropped.
     """
 
     document = "document"
     web = "web"
+    calculation = "calculation"
 
 
 class SupportVerdict(StrEnum):
@@ -61,12 +68,36 @@ class Claim(BaseModel):
     )
 
 
+class CalcProvenance(BaseModel):
+    """Resolvable provenance for a deterministically-calculated value.
+
+    Carried by a ``source_class=calculation`` :class:`Citation`. It records the
+    exact ``expression`` (or named operation) the calculator ran, the exact
+    ``operands`` and ``result`` it produced, and any source-cell provenance the
+    operands were read from — so a computed figure is fully reproducible and is
+    accepted on the strength of the calculator run, not on lexical overlap with a
+    prose span. ``result`` is stored as a string to preserve Decimal exactness.
+    """
+
+    model_config = {"arbitrary_types_allowed": True}
+
+    expression: str | None = None
+    operation: str | None = None
+    operands: list[Decimal] = Field(default_factory=list)
+    result: str
+    unit: str | None = None
+    scale: str | None = None
+    cell_provenance: list[CellProvenance] = Field(default_factory=list)
+
+
 class Citation(BaseModel):
     """A resolvable pointer to the evidence supporting a grounded claim.
 
     Fields are copied verbatim from the supporting
     :class:`~app.models.retrieval.SearchResult` / its ``ChunkMetadata`` so any
-    reviewer can trace the claim back to the exact source.
+    reviewer can trace the claim back to the exact source. A
+    ``source_class=calculation`` citation instead carries :attr:`calc_provenance`
+    (the calculator run that produced the value) and no document span.
     """
 
     chunk_id: str
@@ -78,6 +109,7 @@ class Citation(BaseModel):
     bbox: list[float] | None = None
     excerpt: str | None = None
     url: str | None = None  # populated only for web-sourced citations
+    calc_provenance: CalcProvenance | None = None  # only for calculation citations
 
 
 class GroundedClaim(BaseModel):

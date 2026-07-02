@@ -42,10 +42,12 @@ abstaining), surfaced on the :class:`GroundedAnswer`.
 from __future__ import annotations
 
 import re
+from decimal import Decimal, InvalidOperation
 
 from app.core.llm import complete
 from app.core.logging import get_logger
 from app.models.grounding import (
+    CalcProvenance,
     Citation,
     Claim,
     DroppedClaim,
@@ -54,6 +56,7 @@ from app.models.grounding import (
     SourceClass,
     SupportVerdict,
 )
+from app.models.numeric import CalcResult
 from app.models.retrieval import SearchResult
 
 logger = get_logger(__name__)
@@ -65,6 +68,12 @@ MIN_GROUNDED_FRACTION = 0.5
 
 MIN_MEAN_CONFIDENCE = 0.5
 """Mean support confidence of survivors must clear this, else abstain."""
+
+CALC_CONFIDENCE = 0.99
+"""Confidence for a claim admitted via a deterministic calculation citation.
+
+A figure produced by the exact calculator is as trustworthy as its source cells;
+it is admitted on provenance, so it carries a high, floor-clearing confidence."""
 
 # Citation markers: one or more ``[chunk-id]`` groups trailing a claim line.
 _CITATION_RE = re.compile(r"\[([^\[\]]+)\]")
@@ -117,6 +126,61 @@ def _citation_from_result(result: SearchResult) -> Citation:
     )
 
 
+# ── Calculation source class (numeric fidelity) ──────────────────────────────
+
+# Numeric literals in a claim (thousands separators stripped on compare).
+_NUMBER_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+
+
+def _numeric_tokens(text: str) -> set[Decimal]:
+    """Extract the set of numeric literals in ``text`` as Decimals for comparison."""
+    tokens: set[Decimal] = set()
+    for m in _NUMBER_RE.finditer(text):
+        try:
+            tokens.add(Decimal(m.group().replace(",", "")))
+        except InvalidOperation:  # pragma: no cover - regex guarantees parseable
+            continue
+    return tokens
+
+
+def _calc_citation(calc: CalcResult) -> Citation:
+    """Build a ``source_class=calculation`` Citation carrying a CalcResult's provenance.
+
+    The computed figure is admitted on the strength of this calculator run — the
+    exact expression/operation, operands, result, and any source-cell provenance —
+    not on lexical entailment against a prose span.
+    """
+    return Citation(
+        chunk_id=f"calc-{calc.operation}",
+        source_class=SourceClass.calculation,
+        calc_provenance=CalcProvenance(
+            expression=calc.expression,
+            operation=str(calc.operation),
+            operands=list(calc.operands),
+            result=str(calc.value),
+            unit=calc.unit,
+            scale=str(calc.scale) if calc.scale is not None else None,
+            cell_provenance=list(calc.provenance),
+        ),
+    )
+
+
+def _match_calc(claim_text: str, calc_results: list[CalcResult]) -> CalcResult | None:
+    """Return a CalcResult whose value appears as a numeric literal in the claim.
+
+    This is what lets a correctly-calculated number survive: its value must have
+    been produced by the deterministic calculator during the run. A free-hand
+    number with no matching CalcResult finds nothing here and stays inadmissible.
+    """
+    claim_nums = _numeric_tokens(claim_text)
+    if not claim_nums:
+        return None
+    for calc in calc_results:
+        if calc.value in claim_nums:
+            return calc
+    return None
+
+
 def structural_check(
     claim: Claim, results_by_id: dict[str, SearchResult]
 ) -> tuple[list[Citation], DroppedClaim | None]:
@@ -158,7 +222,9 @@ def support_check(claim_text: str, evidence: str) -> tuple[bool, float]:
     Returns ``(supported, confidence)``. Isolated behind this single function so
     tests can monkeypatch it (or the underlying :func:`app.core.llm.complete`)
     for deterministic, hermetic behaviour. Parsing is intentionally strict and
-    fail-closed: anything that is not an explicit YES is treated as unsupported.
+    fail-closed (see :func:`_parse_support_response`): the verdict line must be
+    exactly YES, and a YES with no confidence strictly above the abstention floor
+    is treated as unsupported. A hedged verdict is never a clean affirmative.
     """
     system = (
         "You are a strict grounding verifier for a financial-document analyst tool. "
@@ -174,27 +240,43 @@ def support_check(claim_text: str, evidence: str) -> tuple[bool, float]:
 
 
 def _parse_support_response(response: str) -> tuple[bool, float]:
-    """Parse the strict YES/NO + confidence response. Fail-closed on anything odd."""
+    """Parse the strict YES/NO + confidence response. Fail-closed on anything odd.
+
+    Fail-closed means: the first line's verdict token must be *exactly* ``YES``
+    (case-insensitive) — a bare "YES". A hedged or multi-token verdict line such
+    as "YES, but this is NOT stated" is NOT a clean affirmative and is treated as
+    unsupported. A supported verdict with no explicit, parseable confidence is
+    also treated as unsupported: a survivor's confidence must independently clear
+    the abstention floor, so we never manufacture a floor-clearing default from a
+    missing number.
+    """
     lines = [ln.strip() for ln in response.strip().splitlines() if ln.strip()]
     if not lines:
         return False, 0.0
-    verdict_token = lines[0].upper()
-    supported = verdict_token.startswith("YES")
-    confidence = 0.0
-    if len(lines) > 1:
-        match = re.search(r"[01](?:\.\d+)?|0?\.\d+", lines[1])
-        if match:
-            try:
-                confidence = max(0.0, min(1.0, float(match.group())))
-            except ValueError:  # pragma: no cover - regex guarantees float-parseable
-                confidence = 0.0
-    if not supported:
-        # Confidence reported is confidence in the (negative) verdict; a survivor's
-        # confidence must reflect support strength, so drops carry 0.0 here.
+    # Require the verdict LINE (not just its prefix) to be exactly YES: strip a
+    # single trailing period the model sometimes adds, then demand an exact match.
+    verdict_token = lines[0].upper().rstrip(".").strip()
+    if verdict_token != "YES":
+        # Anything else — "NO", "YES, but…", "YES because X is NOT stated",
+        # "MAYBE" — is not a clean affirmative. Fail closed.
         return False, 0.0
-    if confidence == 0.0:
-        # Model said YES but gave no usable number; treat support as present but weak.
-        confidence = MIN_MEAN_CONFIDENCE
+    if len(lines) < 2:
+        # Clean YES but no confidence line at all — insufficient to clear the
+        # abstention gate; treat as unsupported rather than default to the floor.
+        return False, 0.0
+    match = re.search(r"[01](?:\.\d+)?|0?\.\d+", lines[1])
+    if not match:
+        # YES with an unparseable confidence line — no admissible confidence.
+        return False, 0.0
+    try:
+        confidence = max(0.0, min(1.0, float(match.group())))
+    except ValueError:  # pragma: no cover - regex guarantees float-parseable
+        return False, 0.0
+    if confidence <= MIN_MEAN_CONFIDENCE:
+        # A supported claim must clear the floor STRICTLY; a confidence pinned at
+        # or below it cannot itself clear the mean-confidence abstention gate, so
+        # do not let it masquerade as a survivor.
+        return False, 0.0
     return True, confidence
 
 
@@ -217,6 +299,7 @@ def ground_answer(
     results: list[SearchResult],
     *,
     request: str | None = None,
+    calc_results: list[CalcResult] | None = None,
 ) -> GroundedAnswer:
     """Enforce grounding on a generated ``answer`` against retrieved ``results``.
 
@@ -226,6 +309,18 @@ def ground_answer(
       2. **Grounding** — every claim must pass the structural check (its citation
          resolves to a retrieved span) *and* the support check (the span entails
          the claim). Claims failing either are dropped.
+
+    Numeric fidelity — the calculation source class
+    -----------------------------------------------
+    ``calc_results`` are the deterministic :class:`CalcResult`s produced by the
+    ``calculate`` / ``calculate_from_table`` tools during the run. A claim whose
+    numeric literal matches one of these results is admitted **via its calculation
+    provenance** (a ``source_class=calculation`` citation), even if the prose span
+    does not lexically state the computed figure — a correctly-calculated number is
+    accepted on the strength of the calculator, not the entailment judge. Crucially,
+    a claim must still resolve to a retrieved document span (structural check) for
+    its context; and a number with NO matching CalcResult that the span does not
+    entail remains inadmissible (free-hand numbers are still dropped).
 
     After dropping, the abstention heuristic decides whether enough trustworthy,
     grounded content remains; if not, a first-class "I don't know" is returned.
@@ -240,6 +335,7 @@ def ground_answer(
         )
 
     results_by_id = _index_results(results)
+    calcs = calc_results or []
 
     # Phase 2 — grounding, claim by claim.
     grounded: list[GroundedClaim] = []
@@ -250,8 +346,29 @@ def ground_answer(
             dropped.append(struct_drop)
             continue
 
-        evidence = "\n\n".join(c.excerpt or "" for c in citations)
+        # Verify against the FULL retrieved text of each cited span, not the
+        # truncated display excerpt: a claim supported by text beyond the excerpt
+        # cutoff must not be wrongly dropped. The truncated excerpt on the
+        # Citation is for display/provenance only.
+        evidence = "\n\n".join(
+            results_by_id[c.chunk_id].text.strip() for c in citations if c.chunk_id in results_by_id
+        )
         supported, confidence = support_check(claim.text, evidence)
+
+        # Numeric-fidelity path: a calculated figure the span does not literally
+        # state is still admissible if it matches a deterministic CalcResult from
+        # this run — accepted via the calculation citation, not lexical entailment.
+        matched_calc = _match_calc(claim.text, calcs)
+        if not supported and matched_calc is not None:
+            grounded.append(
+                GroundedClaim(
+                    text=claim.text,
+                    citations=[*citations, _calc_citation(matched_calc)],
+                    verdict=SupportVerdict.supported,
+                    confidence=CALC_CONFIDENCE,
+                )
+            )
+            continue
         if not supported:
             dropped.append(
                 DroppedClaim(
@@ -262,10 +379,15 @@ def ground_answer(
             )
             continue
 
+        # Supported by the span; if it also references a computed value, attach the
+        # calculation provenance so the figure is auditable back to the calculator.
+        claim_citations = list(citations)
+        if matched_calc is not None:
+            claim_citations.append(_calc_citation(matched_calc))
         grounded.append(
             GroundedClaim(
                 text=claim.text,
-                citations=citations,
+                citations=claim_citations,
                 verdict=SupportVerdict.supported,
                 confidence=confidence,
             )

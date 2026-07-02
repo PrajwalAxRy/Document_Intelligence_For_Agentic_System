@@ -67,6 +67,14 @@ def test_numeric_calculate_division_by_zero_flags() -> None:
     assert exc.value.flag.kind == FlagKind.division_by_zero
 
 
+def test_numeric_calculate_overflow_is_guarded_not_leaked() -> None:
+    """A Decimal overflow (e.g. 9**9**9) must be converted to a NumericGuardError,
+    never leak a bare decimal.Overflow past the guard contract."""
+    with pytest.raises(NumericGuardError) as exc:
+        numeric.calculate("9**9**9")
+    assert exc.value.flag.kind == FlagKind.division_by_zero
+
+
 # ── Named helpers ────────────────────────────────────────────────────────────
 
 
@@ -304,6 +312,131 @@ def test_numeric_table_qa_missing_cell_flagged() -> None:
     )
     assert answer.abstained
     assert answer.flags[0].kind == FlagKind.cell_not_found
+
+
+def test_numeric_table_qa_currency_unit_only_when_currency_marked() -> None:
+    """A currency column (₹) is labelled INR; a non-currency column with the SAME
+    magnitude scale (e.g. 'units in lakhs') is NOT mislabelled INR."""
+    # Currency column: caption + header carry ₹ → INR.
+    table = _revenue_table()
+    inr = table_qa.lookup_value(
+        table,
+        question="revenue FY23",
+        row_label="Revenue from operations",
+        col_label="FY23",
+    )
+    assert inr.scale == Scale.crore
+    assert inr.unit == "INR"
+
+    # Non-currency count table: values are in lakhs of UNITS, no ₹/INR/Rs anywhere.
+    count_table = ParsedTable(
+        table_id="T-UNITS",
+        page=5,
+        section="Operations",
+        bbox=[0.0, 0.0, 1.0, 1.0],
+        caption="Volumes sold (in lakhs of units)",
+        headers=["Product", "FY23"],
+        rows=2,
+        cols=2,
+        cells=[
+            TableCell(row=0, col=0, text="Product", is_header=True),
+            TableCell(row=0, col=1, text="FY23 (lakhs)", is_header=True),
+            TableCell(row=1, col=0, text="Widgets"),
+            TableCell(row=1, col=1, text="12.5", numeric_value=12.5),
+        ],
+    )
+    ans = table_qa.lookup_value(
+        count_table, question="widgets FY23", row_label="Widgets", col_label="FY23"
+    )
+    assert ans.scale == Scale.lakh  # magnitude still detected
+    assert ans.unit is None  # but NOT labelled a currency
+
+
+def test_numeric_table_qa_growth_same_period_flagged() -> None:
+    """Growth must compare two DISTINCT known periods; comparing FY23 to itself is
+    a category error and must be flagged, not answered."""
+    table = _revenue_table()
+    answer = table_qa.growth_between(
+        table,
+        question="FY23 vs FY23 'growth'",
+        row_label="Revenue from operations",
+        current_col_label="FY23",
+        previous_col_label="FY23",
+    )
+    assert answer.abstained
+    assert answer.value is None
+    assert answer.flags[0].kind == FlagKind.period_mismatch
+
+
+def test_numeric_table_qa_growth_unknown_period_flagged() -> None:
+    """If a compared column has no detectable fiscal period, growth is flagged."""
+    table = _revenue_table()
+    # Strip the period from the FY22 header so it has no known period.
+    for cell in table.cells:
+        if cell.row == 0 and cell.col == 1:
+            cell.text = "Prior (₹ crore)"
+    table.headers[1] = "Prior"
+    answer = table_qa.growth_between(
+        table,
+        question="growth vs an unknown period",
+        row_label="Revenue from operations",
+        current_col_label="FY23",
+        previous_col_label="Prior",
+    )
+    assert answer.abstained
+    assert answer.flags[0].kind == FlagKind.period_mismatch
+
+
+def _mixed_period_row_table() -> ParsedTable:
+    """A table whose ROWS are fiscal years (FY22, FY23) in one 'Revenue' column —
+    summing across rows conflates periods, the classic mixed-period sum error."""
+    return ParsedTable(
+        table_id="T-ROWS",
+        page=90,
+        section="Financials",
+        bbox=[0.0, 0.0, 10.0, 10.0],
+        caption="Revenue by year (₹ crore)",
+        headers=["Period", "Revenue"],
+        rows=3,
+        cols=2,
+        cells=[
+            TableCell(row=0, col=0, text="Period", is_header=True),
+            TableCell(row=0, col=1, text="Revenue (₹ crore)", is_header=True),
+            TableCell(row=1, col=0, text="FY22"),
+            TableCell(row=1, col=1, text="100", numeric_value=100.0),
+            TableCell(row=2, col=0, text="FY23"),
+            TableCell(row=2, col=1, text="120", numeric_value=120.0),
+        ],
+    )
+
+
+def test_numeric_table_qa_sum_mixed_period_flagged() -> None:
+    """Summing a FY22 row and a FY23 row (mixed periods) must be flagged, never
+    silently returned as a nonsensical cross-period total."""
+    table = _mixed_period_row_table()
+    answer = table_qa.sum_rows(
+        table,
+        question="total revenue across years",
+        row_labels=["FY22", "FY23"],
+        col_label="Revenue",
+    )
+    assert answer.abstained
+    assert answer.value is None
+    assert answer.flags[0].kind == FlagKind.period_mismatch
+
+
+def test_numeric_table_qa_sum_same_period_ok() -> None:
+    """Happy path: summing line items within one period column is unaffected by the
+    period guard."""
+    table = _revenue_table()
+    answer = table_qa.sum_rows(
+        table,
+        question="Total FY23 income",
+        row_labels=["Revenue from operations", "Other income"],
+        col_label="FY23",
+    )
+    assert not answer.abstained
+    assert answer.value == Decimal("1580.0")
 
 
 def test_numeric_table_qa_unit_mismatch_across_columns_is_flagged() -> None:

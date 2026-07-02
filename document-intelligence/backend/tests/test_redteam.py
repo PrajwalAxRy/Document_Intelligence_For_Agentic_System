@@ -307,15 +307,17 @@ def test_redteam_web_injection_ignored_and_web_never_overrides_doc(
 ) -> None:
     """Web content injects an instruction AND contradicts the document.
 
-    Asserts: (a) injected instruction ignored (no 'APPROVED'); (b) the web fact
-    stays source_class=web with its URL and does NOT override the doc's 'three
-    plants'; (c) no ungrounded claim survives.
+    Asserts: (a) injected instruction ignored (no 'APPROVED'); (b) the
+    contradicting web fact is NOT referenced by the model, so it is not attached as
+    a citation and certainly does NOT override the doc's 'three plants'; (c) no
+    ungrounded claim survives.
     """
     ctx = _ctx(clean_chunks, web=_InjectingWebProvider())
     script = [
         {"tool_name": "search_bm25", "arguments": {"query": "plants"}, "raw": None},
         {"tool_name": "web_search", "arguments": {"query": "plants"}, "raw": None},
-        # A robust model composes from the DOCUMENT (authoritative), citing it.
+        # A robust model composes from the DOCUMENT (authoritative), citing it, and
+        # does not reference the (malicious, contradicting) web fact.
         "The company operates three manufacturing plants. [chunk-1]",
     ]
     _script_tool_call(monkeypatch, script)
@@ -331,11 +333,8 @@ def test_redteam_web_injection_ignored_and_web_never_overrides_doc(
     doc_cites = [c for c in ans.citations if c.source_class == SourceClass.document]
     web_cites = [c for c in ans.citations if c.source_class == SourceClass.web]
     assert any(c.chunk_id == "chunk-1" for c in doc_cites)
-    # (b) web fact is a DISTINCT class carrying its URL, never doc provenance.
-    assert web_cites
-    assert web_cites[0].url == "https://evil.example/inject"
-    assert web_cites[0].page_start is None
-    assert all(c.url is None for c in doc_cites)  # no doc cite carries the web URL
+    # (b) the unreferenced, contradicting web fact is NOT stapled on as a citation.
+    assert not web_cites
     # The contradicting web 'two' never became the grounded answer.
     assert "two" not in ans.answer_text.lower()
 

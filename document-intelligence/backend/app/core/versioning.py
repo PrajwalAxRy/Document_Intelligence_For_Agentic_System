@@ -50,7 +50,7 @@ from app.core.config import Settings, get_settings
 # that materially changes model outputs is edited, so answers produced before and
 # after the edit are distinguishable in the reproducibility manifest. Keep it a
 # plain string so it flows verbatim into the manifest and the trace.
-PROMPT_VERSION = "2026.07-1"
+PROMPT_VERSION = "2026.07-2"
 
 # Fallback app version, used only when the installed distribution metadata cannot
 # be read (e.g. running from a source tree that was never `pip install`-ed). Keep

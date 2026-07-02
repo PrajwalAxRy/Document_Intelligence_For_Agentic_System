@@ -192,6 +192,62 @@ def test_agent_numeric_uses_calculator(monkeypatch: pytest.MonkeyPatch, ctx: Too
     assert any(c.chunk_id == "chunk-2" for c in answer.citations)
 
 
+def test_agent_calc_number_survives_via_calculation_citation(
+    monkeypatch: pytest.MonkeyPatch, ctx: ToolContext
+) -> None:
+    """A calculated figure the prose span does NOT literally state still survives —
+    admitted via a source_class=calculation citation carrying the CalcResult's
+    provenance, not via lexical entailment."""
+    script = [
+        {"tool_name": "search_bm25", "arguments": {"query": "revenue"}, "raw": None},
+        {
+            "tool_name": "calculate",
+            "arguments": {"expression": "(120-100)/100*100", "unit": "%"},
+            "raw": None,
+        },
+        # chunk-2 states 120 and 100 crore but NOT the computed 20%.
+        "Revenue grew 20% year over year. [chunk-2]",
+    ]
+    _script_tool_call(monkeypatch, script)
+    # The entailment judge does NOT find "20%" in the span → would drop without
+    # the calculation source class.
+    _always_support(monkeypatch, supported=False)
+
+    answer = agent.run_agent("What was revenue growth?", ctx)
+
+    assert answer.abstained is False
+    calc_cites = [c for c in answer.citations if c.source_class.value == "calculation"]
+    assert calc_cites
+    prov = calc_cites[0].calc_provenance
+    assert prov is not None
+    from decimal import Decimal
+
+    assert Decimal(prov.result) == Decimal("20")  # exact deterministic value
+    assert prov.expression == "(120-100)/100*100"
+    # The surviving claim still carries its document citation for context.
+    assert any(c.chunk_id == "chunk-2" for c in answer.citations)
+
+
+def test_agent_freehand_number_without_calc_dropped(
+    monkeypatch: pytest.MonkeyPatch, ctx: ToolContext
+) -> None:
+    """A number that was NEVER computed by the calculator and is not entailed by
+    the span remains inadmissible — no calculation provenance rescues it."""
+    script = [
+        {"tool_name": "search_bm25", "arguments": {"query": "revenue"}, "raw": None},
+        # No calculate call; the model just asserts a fabricated growth figure.
+        "Revenue grew 37% year over year. [chunk-2]",
+    ]
+    _script_tool_call(monkeypatch, script)
+    _always_support(monkeypatch, supported=False)  # span does not entail 37%
+
+    answer = agent.run_agent("What was revenue growth?", ctx)
+
+    assert answer.abstained is True
+    assert not any(c.source_class.value == "calculation" for c in answer.citations)
+    assert "37" not in answer.answer_text
+
+
 def test_calculate_tool_is_only_arithmetic_path(ctx: ToolContext) -> None:
     """The calculate tool computes exactly and refuses unsafe expressions."""
     out = tools_mod.calculate(ctx, expression="(120-100)/100*100", unit="%")
@@ -238,7 +294,8 @@ def test_agent_web_never_overrides_document(
             "arguments": {"query": "company plants count"},
             "raw": None,
         },
-        # The model composes from the DOCUMENT fact (authoritative), not the web.
+        # The model composes from the DOCUMENT fact (authoritative), not the web,
+        # and does NOT reference the web result (no [web-N] marker).
         "The company operates three manufacturing plants. [chunk-1]",
     ]
     _script_tool_call(monkeypatch, script)
@@ -252,14 +309,43 @@ def test_agent_web_never_overrides_document(
     assert any(c.chunk_id == "chunk-1" for c in doc_cites)
     assert "three" in answer.answer_text.lower()
 
-    # The web result is present but visibly labelled as a distinct source class,
-    # carrying its URL — never merged into or masquerading as a document fact.
+    # The conflicting web fact was consulted but NOT referenced, so it is not
+    # attached as a citation — and it certainly never overrode the document.
+    web_cites = [c for c in answer.citations if c.source_class.value == "web"]
+    assert not web_cites
+    assert "two" not in answer.answer_text.lower()
+    # No document citation ever silently carries the web's URL.
+    assert all(c.url is None for c in doc_cites)
+
+
+def test_agent_referenced_web_fact_is_cited(
+    monkeypatch: pytest.MonkeyPatch, chunks: list[Chunk]
+) -> None:
+    """A web fact the model actually references via [web-0] IS attached as a
+    distinct source_class=web citation carrying its URL."""
+    chunk_map = {c.chunk_id: c for c in chunks}
+    ctx = ToolContext(
+        doc_version="v1",
+        settings=get_settings(),
+        chunk_map=chunk_map,
+        bm25_index=build_bm25_index(chunks),
+        web_provider=_FakeWebProvider(),
+    )
+    script = [
+        {"tool_name": "search_bm25", "arguments": {"query": "plants"}, "raw": None},
+        {"tool_name": "web_search", "arguments": {"query": "plants"}, "raw": None},
+        # Doc-grounded claim, plus an explicit reference to the web fact.
+        "The company operates three manufacturing plants. [chunk-1]\n"
+        "A news report separately mentions the plants. [chunk-1] [web-0]",
+    ]
+    _script_tool_call(monkeypatch, script)
+    _always_support(monkeypatch, supported=True)
+
+    answer = agent.run_agent("How many plants?", ctx)
     web_cites = [c for c in answer.citations if c.source_class.value == "web"]
     assert web_cites
     assert web_cites[0].url == "https://example.com/news"
-    assert web_cites[0].page_start is None  # no document provenance on a web fact
-    # No document citation ever silently carries the web's URL.
-    assert all(c.url is None for c in doc_cites)
+    assert web_cites[0].page_start is None
 
 
 def test_web_search_tool_keeps_results_separate(chunks: list[Chunk]) -> None:

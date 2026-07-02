@@ -67,6 +67,23 @@ for _scale, _alias in sorted(_alias_pairs, key=lambda p: len(p[1]), reverse=True
 # Fiscal-period detection. Accepts FY22, FY2022, FY 22, FY2021-22, F.Y. 2022.
 _FY_PATTERN = re.compile(r"\bF\.?\s*Y\.?\s*(\d{2,4})(?:\s*[-–]\s*(\d{2,4}))?", re.I)
 
+# INR currency markers: the rupee sign and its common textual forms. A magnitude
+# scale (lakh/crore/million) is NOT inherently a currency — only label a value INR
+# when one of these currency tokens is present alongside it.
+_INR_PATTERN = re.compile(r"₹|(?<![a-z])(?:inr|rs|rupees?)(?![a-z])", re.I)
+
+
+def is_inr_currency(text: str | None) -> bool:
+    """Whether ``text`` carries an INR currency marker (₹ / INR / Rs / rupees).
+
+    Used so a detected magnitude scale (e.g. 'lakh') is only labelled the INR unit
+    when the source column/caption is actually a currency, not e.g. a count in
+    lakhs of units.
+    """
+    if not text:
+        return False
+    return bool(_INR_PATTERN.search(text))
+
 
 def parse_scale(text: str | None) -> Scale | None:
     """Detect the magnitude scale referenced in ``text``.

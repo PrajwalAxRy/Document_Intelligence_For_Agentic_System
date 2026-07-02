@@ -232,16 +232,97 @@ def test_grounding_only_supported_claims_survive_mixed(
     assert len(ga.dropped_claims) == 2
 
 
+# ── Calculation source class: numeric fidelity ────────────────────────────────
+
+
+def test_grounding_calc_number_admitted_via_calculation_citation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A figure the span does not literally state is admitted when it matches a
+    deterministic CalcResult — via a source_class=calculation citation, not the
+    entailment judge (which here says NO)."""
+    from decimal import Decimal
+
+    from app.models.numeric import CalcResult, Operation
+
+    _mock_complete(monkeypatch, "NO\n0.9")  # entailment judge does NOT support it
+    results = [_result("chunk-1", "Revenue was 120 crore in FY23 and 100 crore in FY22.")]
+    calc = CalcResult(
+        operation=Operation.expression,
+        value=Decimal("20"),
+        expression="(120-100)/100*100",
+        unit="%",
+    )
+    ga = grounding.ground_answer(
+        "Revenue grew 20% year over year. [chunk-1]",
+        results,
+        calc_results=[calc],
+    )
+    assert ga.abstained is False
+    calc_cites = [c for c in ga.claims[0].citations if c.source_class == SourceClass.calculation]
+    assert calc_cites
+    assert calc_cites[0].calc_provenance is not None
+    assert calc_cites[0].calc_provenance.expression == "(120-100)/100*100"
+
+
+def test_grounding_freehand_number_without_calc_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A number with NO matching CalcResult and no span entailment stays dropped —
+    free-hand numbers remain inadmissible even when calc_results are supplied."""
+    from decimal import Decimal
+
+    from app.models.numeric import CalcResult, Operation
+
+    _mock_complete(monkeypatch, "NO\n0.9")
+    results = [_result("chunk-1", "Revenue was 120 crore in FY23 and 100 crore in FY22.")]
+    # A calc exists but for a DIFFERENT value (20), not the fabricated 37.
+    calc = CalcResult(operation=Operation.expression, value=Decimal("20"), expression="x")
+    ga = grounding.ground_answer(
+        "Revenue grew 37% year over year. [chunk-1]",
+        results,
+        calc_results=[calc],
+    )
+    assert ga.abstained is True
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
 # ── Support-response parsing edge cases ───────────────────────────────────────
 
 
-def test_grounding_support_response_yes_without_confidence(
+def test_grounding_support_response_bare_yes_does_not_clear_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A bare 'YES' with no confidence must NOT be pinned to the floor and clear
+    the abstention gate: a survivor's confidence must independently exceed the
+    floor, so a confidence-less YES is fail-closed to unsupported."""
     _mock_complete(monkeypatch, "YES")  # no confidence line
     supported, conf = grounding.support_check("claim", "evidence")
-    assert supported is True
-    assert conf == grounding.MIN_MEAN_CONFIDENCE
+    assert supported is False
+    assert conf == 0.0
+
+
+def test_grounding_support_response_hedged_yes_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hedged verdict line ('YES, but this is NOT stated…') is not a clean
+    affirmative and must be treated as unsupported (fail-closed), even though it
+    starts with 'YES'."""
+    _mock_complete(monkeypatch, "YES, but this is NOT stated in the evidence\n0.95")
+    supported, conf = grounding.support_check("claim", "evidence")
+    assert supported is False
+    assert conf == 0.0
+
+
+def test_grounding_support_response_yes_at_floor_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A YES whose confidence merely equals the floor cannot clear the mean-
+    confidence gate; it is fail-closed to unsupported."""
+    _mock_complete(monkeypatch, f"YES\n{grounding.MIN_MEAN_CONFIDENCE}")
+    supported, conf = grounding.support_check("claim", "evidence")
+    assert supported is False
+    assert conf == 0.0
 
 
 def test_grounding_support_response_garbage_fails_closed(
@@ -251,3 +332,38 @@ def test_grounding_support_response_garbage_fails_closed(
     supported, conf = grounding.support_check("claim", "evidence")
     assert supported is False
     assert conf == 0.0
+
+
+def test_grounding_supported_beyond_excerpt_cutoff_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A claim supported only by text BEYOND the 300-char display excerpt must not
+    be dropped: the support check runs against the full retrieved span, while the
+    truncated excerpt is display-only provenance."""
+    # Build a span whose supporting sentence lives well past the excerpt cutoff.
+    filler = "The prospectus discusses the business at length. " * 12  # > 300 chars
+    supporting = "The promoter holds 55% of the equity share capital."
+    full_text = filler + supporting
+    results = [_result("chunk-1", full_text)]
+
+    captured: dict[str, str] = {}
+
+    def fake(messages: list[dict[str, str]], **_k: object) -> str:
+        captured["evidence"] = messages[0]["content"]
+        # A faithful verifier: YES only because the full span contains the fact.
+        return "YES\n0.95" if "55%" in messages[0]["content"] else "NO\n0.9"
+
+    monkeypatch.setattr(grounding, "complete", fake)
+
+    ga = grounding.ground_answer(
+        "The promoter holds 55% of the equity share capital. [chunk-1]", results
+    )
+
+    # The full span (with the beyond-cutoff fact) reached the support check…
+    assert "55%" in captured["evidence"]
+    assert len(captured["evidence"]) > grounding._EXCERPT_MAX
+    # …so the claim survived, while its display excerpt stays truncated.
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+    cit = ga.claims[0].citations[0]
+    assert cit.excerpt is not None and cit.excerpt.endswith("…")

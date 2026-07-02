@@ -28,7 +28,13 @@ from app.models.numeric import (
     TableAnswer,
 )
 from app.reasoning import numeric
-from app.reasoning.units import guard_same_scale, parse_fiscal_period, parse_scale
+from app.reasoning.units import (
+    guard_same_period,
+    guard_same_scale,
+    is_inr_currency,
+    parse_fiscal_period,
+    parse_scale,
+)
 
 logger = get_logger(__name__)
 
@@ -159,13 +165,48 @@ def column_scale(table: ParsedTable, col: int) -> Scale | None:
 
 
 def column_period(table: ParsedTable, col: int) -> str | None:
-    """Best-effort fiscal period for a column, from its header."""
+    """Best-effort fiscal period for a column, from its header then the caption."""
     header_cell = next((c for c in table.cells if c.is_header and c.col == col), None)
     for text in (header_cell.text if header_cell else None, table.caption):
         period = parse_fiscal_period(text)
         if period is not None:
             return period
     return None
+
+
+def column_unit(table: ParsedTable, col: int) -> str | None:
+    """The unit label for a column's values, or ``None``.
+
+    Only returns ``"INR"`` when a currency marker (₹ / INR / Rs / rupees) is
+    actually present in the column header or caption — a bare magnitude scale
+    (e.g. 'lakh') is NOT assumed to be currency, so non-currency columns are not
+    mislabelled INR.
+    """
+    header_cell = next((c for c in table.cells if c.is_header and c.col == col), None)
+    candidates: list[str | None] = [
+        header_cell.text if header_cell else None,
+        table.headers[col] if col < len(table.headers) else None,
+        table.caption,
+    ]
+    if any(is_inr_currency(text) for text in candidates):
+        return "INR"
+    return None
+
+
+def _row_label_period(table: ParsedTable, row: int, label_col: int = 0) -> str | None:
+    """Best-effort fiscal period from a row's own label cell (e.g. a 'FY22' row)."""
+    label_cell = table.get_cell(row, label_col)
+    return parse_fiscal_period(label_cell.text) if label_cell else None
+
+
+def cell_period(table: ParsedTable, prov: CellProvenance, *, label_col: int = 0) -> str | None:
+    """Resolve the fiscal period a resolved cell belongs to.
+
+    A period can be encoded in the column header (the common case) or in the row
+    label itself (e.g. summing a 'FY22' row with a 'FY23' row — a classic
+    mixed-period error). Prefer the column header, then fall back to the row label.
+    """
+    return column_period(table, prov.col) or _row_label_period(table, prov.row, label_col)
 
 
 def lookup_value(
@@ -188,7 +229,7 @@ def lookup_value(
         question=question,
         value=Decimal(str(cell.numeric_value)),
         scale=column_scale(table, col),
-        unit="INR" if column_scale(table, col) else None,
+        unit=column_unit(table, col),
         provenance=[prov],
     )
 
@@ -229,6 +270,28 @@ def growth_between(
     except NumericGuardError as exc:
         return TableAnswer(
             question=question, flags=[exc.flag], abstained=True, provenance=provenance
+        )
+
+    # A growth rate is only meaningful between two DISTINCT, known fiscal periods.
+    # Comparing a period to itself (or to an unknown period) is a category error —
+    # flag rather than emit a spurious "growth".
+    cur_period = column_period(table, cur_prov.col)
+    prev_period = column_period(table, prev_prov.col)
+    if cur_period is None or prev_period is None or cur_period == prev_period:
+        return TableAnswer(
+            question=question,
+            flags=[
+                NumericFlag(
+                    kind=FlagKind.period_mismatch,
+                    message=(
+                        "Growth requires two distinct known fiscal periods; got "
+                        f"current={cur_period!r}, previous={prev_period!r}."
+                    ),
+                    provenance=provenance,
+                )
+            ],
+            abstained=True,
+            provenance=provenance,
         )
 
     try:
@@ -276,6 +339,16 @@ def sum_rows(
         cells.append(cell)
         provenance.append(prov)
 
+    # A sum must stay within a single fiscal period: summing a 'FY22' row with a
+    # 'FY23' row (or any mixed-period set) conflates periods and is flagged.
+    periods = [cell_period(table, p, label_col=label_col) for p in provenance]
+    try:
+        guard_same_period(periods, provenance=provenance)
+    except NumericGuardError as exc:
+        return TableAnswer(
+            question=question, flags=[exc.flag], abstained=True, provenance=provenance
+        )
+
     scale = column_scale(table, provenance[0].col)
     calc = numeric.total(
         [Decimal(str(c.numeric_value)) for c in cells],
@@ -286,7 +359,7 @@ def sum_rows(
         question=question,
         value=calc.value,
         scale=scale,
-        unit="INR" if scale else None,
+        unit=column_unit(table, provenance[0].col),
         calc=calc,
         provenance=provenance,
     )

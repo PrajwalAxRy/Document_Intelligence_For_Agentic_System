@@ -361,7 +361,11 @@ def web_search(ctx: ToolContext, *, query: str, top_k: int = 5) -> ToolOutput:
             text="Web search returned no results (or is disabled).",
             provenance_summary="web:none",
         )
-    lines = [f"[WEB] {r.title} — {r.snippet} (source: {r.url})" for r in results]
+    # Emit an explicit [web-N] marker per result so the model can *reference* a
+    # specific web fact in its answer. Only referenced web facts are attached as
+    # citations (see agent._attach_web_citations) — unused web hits are consulted,
+    # not cited.
+    lines = [f"[web-{i}] {r.title} — {r.snippet} (source: {r.url})" for i, r in enumerate(results)]
     return ToolOutput(
         web_results=results,
         text="\n".join(lines),

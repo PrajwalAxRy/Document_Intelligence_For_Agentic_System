@@ -19,7 +19,7 @@ from __future__ import annotations
 import ast
 import operator
 from collections.abc import Callable
-from decimal import Decimal, DivisionByZero, InvalidOperation, getcontext
+from decimal import Decimal, DecimalException, getcontext
 
 from app.core.logging import get_logger
 from app.models.numeric import (
@@ -132,7 +132,10 @@ def calculate(
     """
     try:
         value = _safe_eval(expression)
-    except (DivisionByZero, InvalidOperation) as exc:
+    except DecimalException as exc:
+        # Catch the FULL Decimal exception hierarchy — DivisionByZero,
+        # InvalidOperation, AND Overflow (e.g. ``9**9**9``) — so no arithmetic
+        # error escapes the guard contract as a bare decimal exception.
         flag = NumericFlag(
             kind=FlagKind.division_by_zero,
             message=f"Arithmetic error evaluating {expression!r}: {exc}",
