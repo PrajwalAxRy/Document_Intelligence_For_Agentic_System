@@ -95,6 +95,28 @@ class GenerationMetrics(BaseModel):
     faithfulness: float | None = None  # 0–1: fraction of claims grounded
     citation_coverage: float | None = None  # 0–1: fraction of claims with valid citation
     answer_relevance: float | None = None  # 0–1: RAGAS-style relevance
+    context_precision: float | None = None  # 0–1: retrieved context that is relevant
+    context_recall: float | None = None  # 0–1: gold context that was retrieved
+    citation_correctness: float | None = None  # 0–1: cited spans resolve to gold/retrieved
+
+
+class FailureMode(StrEnum):
+    """Where an item failed, so retrieval and generation quality stay separable.
+
+    - ``none``: the item passed (answered/abstained correctly).
+    - ``retrieval``: at least one gold span was NOT retrieved — the generator was
+      never given the evidence, so this is a retrieval miss, not a generation bug.
+    - ``generation``: the gold spans WERE retrieved but the answer was wrong,
+      unfaithful, or uncited — the failure sits downstream of retrieval.
+    - ``error``: the pipeline raised / could not produce a result.
+    - ``abstention``: expected an answer but the pipeline abstained (or vice versa).
+    """
+
+    none = "none"
+    retrieval = "retrieval"
+    generation = "generation"
+    error = "error"
+    abstention = "abstention"
 
 
 class ItemResult(BaseModel):
@@ -102,11 +124,29 @@ class ItemResult(BaseModel):
     category: QuestionCategory
     predicted_answer: str | None = None
     retrieved_spans: list[SourceSpan] = Field(default_factory=list)
+    cited_spans: list[SourceSpan] = Field(
+        default_factory=list,
+        description="Spans the answer actually cited (subset of retrieved, ideally).",
+    )
     retrieval: RetrievalMetrics = Field(default_factory=RetrievalMetrics)
     generation: GenerationMetrics = Field(default_factory=GenerationMetrics)
     abstained: bool = False
+    failure_mode: FailureMode = FailureMode.none
     error: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class SliceReport(BaseModel):
+    """Per-category (per-slice) aggregate of retrieval + generation quality."""
+
+    category: QuestionCategory
+    count: int
+    retrieval: RetrievalMetrics = Field(default_factory=RetrievalMetrics)
+    generation: GenerationMetrics = Field(default_factory=GenerationMetrics)
+    retrieval_failures: int = 0
+    generation_failures: int = 0
+    errors: int = 0
+    abstentions: int = 0
 
 
 class EvalReport(BaseModel):
@@ -118,5 +158,12 @@ class EvalReport(BaseModel):
     by_category: dict[str, int] = Field(default_factory=dict)
     retrieval: RetrievalMetrics = Field(default_factory=RetrievalMetrics)
     generation: GenerationMetrics = Field(default_factory=GenerationMetrics)
+    slices: list[SliceReport] = Field(
+        default_factory=list, description="Per-category retrieval + generation breakdown"
+    )
+    retrieval_failures: int = 0
+    generation_failures: int = 0
+    errors: int = 0
+    abstentions: int = 0
     results: list[ItemResult] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)

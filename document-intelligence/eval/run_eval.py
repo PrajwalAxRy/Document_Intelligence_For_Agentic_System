@@ -41,13 +41,21 @@ sys.path.insert(0, str(_BACKEND))
 
 from app.models.eval import (  # noqa: E402  (import after sys.path bootstrap, by design)
     EvalReport,
+    FailureMode,
     GenerationMetrics,
     GoldenItem,
     GoldenSet,
     ItemResult,
     QuestionCategory,
     RetrievalMetrics,
+    SliceReport,
     SourceSpan,
+)
+from app.reasoning.eval_metrics import (  # noqa: E402
+    aggregate_generation,
+    aggregate_retrieval,
+    get_scorer,
+    score_item,
 )
 
 GOLDEN_DIR = Path(__file__).parent / "golden"
@@ -67,9 +75,7 @@ def _dummy_pipeline(question: str, item: GoldenItem) -> ItemResult:
         category=item.category,
         predicted_answer="[dummy pipeline — no real answer]" if not abstained else None,
         abstained=abstained,
-        retrieval=RetrievalMetrics(
-            precision_at_k=None, recall_at_k=None, mrr_at_k=None
-        ),
+        retrieval=RetrievalMetrics(precision_at_k=None, recall_at_k=None, mrr_at_k=None),
         generation=GenerationMetrics(faithfulness=None, citation_coverage=None),
     )
 
@@ -124,9 +130,7 @@ def _make_retrieval_pipeline(rerank: bool = False):  # type: ignore[no-untyped-d
             _state["bm25_index"] = idx
             _state["chunk_map"] = {c.chunk_id: c for c in chunks}
             _state["ready"] = True
-            print(
-                f"  [INFO] Retrieval pipeline ready — {len(chunks)} chunks from sample doc"
-            )
+            print(f"  [INFO] Retrieval pipeline ready — {len(chunks)} chunks from sample doc")
             return True
         except Exception as exc:
             print(f"  [WARN] Could not initialise retrieval pipeline: {exc}")
@@ -139,9 +143,7 @@ def _make_retrieval_pipeline(rerank: bool = False):  # type: ignore[no-untyped-d
                 pages.add(p)
         return pages
 
-    def _retrieval_metrics(
-        results: list, gold_spans: list[SourceSpan], k: int
-    ) -> RetrievalMetrics:
+    def _retrieval_metrics(results: list, gold_spans: list[SourceSpan], k: int) -> RetrievalMetrics:
         if not results or not gold_spans:
             return RetrievalMetrics()
 
@@ -156,10 +158,7 @@ def _make_retrieval_pipeline(rerank: bool = False):  # type: ignore[no-untyped-d
         # MRR: rank of first relevant hit
         mrr = 0.0
         for rank, r in enumerate(results, start=1):
-            if any(
-                r.metadata.page_start <= s.page <= r.metadata.page_end
-                for s in gold_spans
-            ):
+            if any(r.metadata.page_start <= s.page <= r.metadata.page_end for s in gold_spans):
                 mrr = 1.0 / rank
                 break
 
@@ -198,8 +197,7 @@ def _make_retrieval_pipeline(rerank: bool = False):  # type: ignore[no-untyped-d
             )
 
         retrieved_spans = [
-            SourceSpan(page=r.metadata.page_start, section=r.metadata.section)
-            for r in results
+            SourceSpan(page=r.metadata.page_start, section=r.metadata.section) for r in results
         ]
 
         metrics = _retrieval_metrics(results, item.source_spans, k=5)
@@ -240,9 +238,7 @@ def _make_agent_pipeline():  # type: ignore[no-untyped-def]
 
             sample_txt = Path(__file__).parent / "sample_docs" / "tiger.txt"
             if not sample_txt.exists():
-                print(
-                    "  [WARN] eval/sample_docs/tiger.txt not found — agent pipeline unavailable"
-                )
+                print("  [WARN] eval/sample_docs/tiger.txt not found — agent pipeline unavailable")
                 return False
 
             text = sample_txt.read_text(encoding="utf-8", errors="ignore")
@@ -270,9 +266,7 @@ def _make_agent_pipeline():  # type: ignore[no-untyped-def]
             )
             _state["ctx"] = ctx
             _state["ready"] = True
-            print(
-                f"  [INFO] Agent pipeline ready — {len(chunks)} chunks from sample doc"
-            )
+            print(f"  [INFO] Agent pipeline ready — {len(chunks)} chunks from sample doc")
             return True
         except Exception as exc:
             print(f"  [WARN] Could not initialise agent pipeline: {exc}")
@@ -293,25 +287,22 @@ def _make_agent_pipeline():  # type: ignore[no-untyped-def]
         except Exception as exc:
             return ItemResult(item_id=item.id, category=item.category, error=str(exc))
 
-        retrieved_spans = [
+        cited_spans = [
             SourceSpan(page=c.page_start, section=c.section)
             for c in answer.citations
             if c.page_start is not None
         ]
-        coverage = 0.0 if answer.abstained else 1.0
         return ItemResult(
             item_id=item.id,
             category=item.category,
             predicted_answer=None if answer.abstained else answer.answer_text,
-            retrieved_spans=retrieved_spans,
+            retrieved_spans=cited_spans,
+            cited_spans=cited_spans,
             abstained=answer.abstained,
-            generation=GenerationMetrics(citation_coverage=coverage),
             metadata={
                 "tool_calls_used": answer.tool_calls_used,
                 "budget_exceeded": answer.budget_exceeded,
-                "web_citations": sum(
-                    1 for c in answer.citations if c.source_class.value == "web"
-                ),
+                "web_citations": sum(1 for c in answer.citations if c.source_class.value == "web"),
             },
         )
 
@@ -324,45 +315,38 @@ PIPELINES: dict[str, object] = {
 }
 
 
-# ── Metric computation ────────────────────────────────────────────────────────
+# ── Slicing & failure tallies ──────────────────────────────────────────────────
 
 
-def _compute_retrieval_metrics(results: list[ItemResult]) -> RetrievalMetrics:
-    """Aggregate retrieval metrics over all results that have them."""
-    p_vals = [
-        r.retrieval.precision_at_k
-        for r in results
-        if r.retrieval.precision_at_k is not None
-    ]
-    r_vals = [
-        r.retrieval.recall_at_k for r in results if r.retrieval.recall_at_k is not None
-    ]
-    m_vals = [r.retrieval.mrr_at_k for r in results if r.retrieval.mrr_at_k is not None]
+def _build_slices(golden: GoldenSet, results: list[ItemResult]) -> list[SliceReport]:
+    """Group results by category and aggregate retrieval + generation per slice,
+    plus the retrieval-vs-generation failure counts that keep the two separable."""
+    by_cat: dict[QuestionCategory, list[ItemResult]] = {}
+    for r in results:
+        by_cat.setdefault(r.category, []).append(r)
 
-    return RetrievalMetrics(
-        precision_at_k=sum(p_vals) / len(p_vals) if p_vals else None,
-        recall_at_k=sum(r_vals) / len(r_vals) if r_vals else None,
-        mrr_at_k=sum(m_vals) / len(m_vals) if m_vals else None,
-    )
-
-
-def _compute_generation_metrics(results: list[ItemResult]) -> GenerationMetrics:
-    """Aggregate generation metrics over all results that have them."""
-    f_vals = [
-        r.generation.faithfulness
-        for r in results
-        if r.generation.faithfulness is not None
-    ]
-    c_vals = [
-        r.generation.citation_coverage
-        for r in results
-        if r.generation.citation_coverage is not None
-    ]
-
-    return GenerationMetrics(
-        faithfulness=sum(f_vals) / len(f_vals) if f_vals else None,
-        citation_coverage=sum(c_vals) / len(c_vals) if c_vals else None,
-    )
+    slices: list[SliceReport] = []
+    for category in QuestionCategory:
+        bucket = by_cat.get(category, [])
+        if not bucket:
+            continue
+        slices.append(
+            SliceReport(
+                category=category,
+                count=len(bucket),
+                retrieval=aggregate_retrieval(bucket),
+                generation=aggregate_generation(bucket),
+                retrieval_failures=sum(
+                    1 for r in bucket if r.failure_mode == FailureMode.retrieval
+                ),
+                generation_failures=sum(
+                    1 for r in bucket if r.failure_mode == FailureMode.generation
+                ),
+                errors=sum(1 for r in bucket if r.failure_mode == FailureMode.error),
+                abstentions=sum(1 for r in bucket if r.failure_mode == FailureMode.abstention),
+            )
+        )
+    return slices
 
 
 # ── Runner ────────────────────────────────────────────────────────────────────
@@ -378,7 +362,10 @@ def run_pipeline(
     pipeline_name: str,
     pipeline_fn: object,
     rerank: bool = False,
+    scorer_name: str = "deterministic",
 ) -> EvalReport:
+    scorer = get_scorer(scorer_name)
+    items_by_id: dict[str, GoldenItem] = {it.id: it for it in golden.items}
     results: list[ItemResult] = []
     by_category: dict[str, int] = {}
 
@@ -393,6 +380,11 @@ def run_pipeline(
                 category=item.category,
                 error=str(exc),
             )
+        # Score generation metrics + attribute the failure mode. The retrieved
+        # spans' excerpts are the deterministic scorer's context proxy.
+        gold = items_by_id.get(result.item_id, item)
+        context = [s.excerpt for s in result.retrieved_spans if s.excerpt] or None
+        result = score_item(gold, result, retrieved_context=context, scorer=scorer)
         results.append(result)
 
     return EvalReport(
@@ -400,10 +392,19 @@ def run_pipeline(
         golden_set_version=golden.version,
         total_items=len(golden.items),
         by_category=by_category,
-        retrieval=_compute_retrieval_metrics(results),
-        generation=_compute_generation_metrics(results),
+        retrieval=aggregate_retrieval(results),
+        generation=aggregate_generation(results),
+        slices=_build_slices(golden, results),
+        retrieval_failures=sum(1 for r in results if r.failure_mode == FailureMode.retrieval),
+        generation_failures=sum(1 for r in results if r.failure_mode == FailureMode.generation),
+        errors=sum(1 for r in results if r.failure_mode == FailureMode.error),
+        abstentions=sum(1 for r in results if r.failure_mode == FailureMode.abstention),
         results=results,
-        metadata={"rerank": rerank, "source_document": golden.source_document},
+        metadata={
+            "rerank": rerank,
+            "scorer": scorer.name,
+            "source_document": golden.source_document,
+        },
     )
 
 
@@ -438,8 +439,18 @@ def main() -> None:
     parser.add_argument(
         "--golden",
         type=Path,
-        default=GOLDEN_DIR / "seed_v0.1.json",
-        help="Path to golden set JSON file",
+        default=GOLDEN_DIR / "seed_v0.2.json",
+        help="Path to golden set JSON file (defaults to the current v0.2 set)",
+    )
+    parser.add_argument(
+        "--scorer",
+        choices=["deterministic", "ragas"],
+        default="deterministic",
+        help=(
+            "Generation metric scorer. 'deterministic' is hermetic (default, used "
+            "in CI); 'ragas' requires the eval-ragas extra + an LLM key and falls "
+            "back to deterministic if unavailable."
+        ),
     )
     args = parser.parse_args()
 
@@ -454,11 +465,7 @@ def main() -> None:
     PIPELINES["retrieval"] = _make_retrieval_pipeline(rerank=rerank)
     PIPELINES["agent"] = _make_agent_pipeline()
 
-    pipelines_to_run: list[str]
-    if args.full:
-        pipelines_to_run = ["dummy", "retrieval", "agent"]
-    else:
-        pipelines_to_run = [args.pipeline]
+    pipelines_to_run: list[str] = ["dummy", "retrieval", "agent"] if args.full else [args.pipeline]
 
     for name in pipelines_to_run:
         fn = PIPELINES.get(name)
@@ -466,24 +473,53 @@ def main() -> None:
             print(f"  [WARN] Pipeline '{name}' not implemented yet — skipping")
             continue
 
-        print(f"\nRunning pipeline: {name} (rerank={rerank})")
-        report = run_pipeline(golden, name, fn, rerank=rerank)
+        print(f"\nRunning pipeline: {name} (rerank={rerank}, scorer={args.scorer})")
+        report = run_pipeline(golden, name, fn, rerank=rerank, scorer_name=args.scorer)
         out_path = write_report(report, name)
-        print(f"  Items: {report.total_items}")
-        print(f"  By category: {report.by_category}")
-        if report.retrieval.precision_at_k is not None:
-            print(
-                f"  Precision@k={report.retrieval.k}: {report.retrieval.precision_at_k:.3f}"
-            )
-        if report.retrieval.recall_at_k is not None:
-            print(
-                f"  Recall@k={report.retrieval.k}:    {report.retrieval.recall_at_k:.3f}"
-            )
-        if report.retrieval.mrr_at_k is not None:
-            print(
-                f"  MRR@k={report.retrieval.k}:       {report.retrieval.mrr_at_k:.3f}"
-            )
+        _print_report(report)
         print(f"  Report written: {out_path}")
+
+
+def _fmt(value: float | None) -> str:
+    return f"{value:.3f}" if value is not None else "  n/a"
+
+
+def _print_report(report: EvalReport) -> None:
+    print(f"  Items: {report.total_items}  By category: {report.by_category}")
+    print(
+        f"  Failures — retrieval: {report.retrieval_failures}  "
+        f"generation: {report.generation_failures}  "
+        f"abstention: {report.abstentions}  error: {report.errors}"
+    )
+    print("  Per-slice metrics (retrieval P/R/MRR | generation F/AR/CP/CR/CIT):")
+    header = (
+        f"    {'slice':<12}{'n':>3}  "
+        f"{'P':>6}{'R':>6}{'MRR':>6}  "
+        f"{'faith':>6}{'ans_r':>6}{'ctx_p':>6}{'ctx_r':>6}{'cite':>6}  "
+        f"{'ret_f':>6}{'gen_f':>6}"
+    )
+    print(header)
+    for s in report.slices:
+        g = s.generation
+        r = s.retrieval
+        print(
+            f"    {s.category.value:<12}{s.count:>3}  "
+            f"{_fmt(r.precision_at_k):>6}{_fmt(r.recall_at_k):>6}{_fmt(r.mrr_at_k):>6}  "
+            f"{_fmt(g.faithfulness):>6}{_fmt(g.answer_relevance):>6}"
+            f"{_fmt(g.context_precision):>6}{_fmt(g.context_recall):>6}"
+            f"{_fmt(g.citation_correctness):>6}  "
+            f"{s.retrieval_failures:>6}{s.generation_failures:>6}"
+        )
+    ov_r = report.retrieval
+    ov_g = report.generation
+    print(
+        f"    {'OVERALL':<12}{report.total_items:>3}  "
+        f"{_fmt(ov_r.precision_at_k):>6}{_fmt(ov_r.recall_at_k):>6}{_fmt(ov_r.mrr_at_k):>6}  "
+        f"{_fmt(ov_g.faithfulness):>6}{_fmt(ov_g.answer_relevance):>6}"
+        f"{_fmt(ov_g.context_precision):>6}{_fmt(ov_g.context_recall):>6}"
+        f"{_fmt(ov_g.citation_correctness):>6}  "
+        f"{report.retrieval_failures:>6}{report.generation_failures:>6}"
+    )
 
 
 if __name__ == "__main__":

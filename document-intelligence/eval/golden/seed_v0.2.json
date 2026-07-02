@@ -1,0 +1,492 @@
+{
+  "version": "0.2.0",
+  "source_document": "tiger.txt",
+  "items": [
+    {
+      "id": "fact-001",
+      "question": "Which two embedding models are compared in this evaluation?",
+      "category": "factual",
+      "difficulty": "easy",
+      "expected_answer": "OpenAI's text-embedding-3-small (768 dimensions) and Voyage AI's voyage-finance-2 (1024 dimensions).",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "Embedding Models Compared: General vs. Domain-Specialized",
+          "excerpt": "OpenAI's text-embedding-3-small (768 dimensions) Voyage AI's voyage-finance-2 (1,024 dimensions)"
+        }
+      ],
+      "notes": "Both model names and their dimensions must be present."
+    },
+    {
+      "id": "fact-002",
+      "question": "What database tool is used to simplify the test environment setup in this evaluation?",
+      "category": "factual",
+      "difficulty": "easy",
+      "expected_answer": "pgai Vectorizer, an open-source tool for embedding creation and sync built on PostgreSQL.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "Setting Up the Test Environment",
+          "excerpt": "we'll use pgai Vectorizer to simplify the test massively"
+        }
+      ]
+    },
+    {
+      "id": "fact-003",
+      "question": "What is the overall accuracy of the Voyage finance-2 model in the evaluation?",
+      "category": "factual",
+      "difficulty": "easy",
+      "expected_answer": "54% overall accuracy.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "The Results",
+          "excerpt": "the Voyage finance-2 model achieved 54 % overall accuracy"
+        }
+      ]
+    },
+    {
+      "id": "fact-004",
+      "question": "What is the overall accuracy of OpenAI's text-embedding-3-small in this evaluation?",
+      "category": "factual",
+      "difficulty": "easy",
+      "expected_answer": "38.5% overall accuracy.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "The Results",
+          "excerpt": "OpenAI's text-embedding-3-small at 38.5 %"
+        }
+      ]
+    },
+    {
+      "id": "fact-005",
+      "question": "What dataset is used for the embedding model evaluation?",
+      "category": "factual",
+      "difficulty": "easy",
+      "expected_answer": "The MemGPT/example-sec-filings dataset from Hugging Face, loaded via pgai Vectorizer.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "Setting Up the Test Environment",
+          "excerpt": "ai.load_dataset( name => 'MemGPT/example-sec-filings'"
+        }
+      ]
+    },
+    {
+      "id": "fact-006",
+      "question": "Who wrote this article and when was it published?",
+      "category": "factual",
+      "difficulty": "easy",
+      "expected_answer": "It was written by Jacky Liang and published on December 20th, 2024.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "General-Purpose vs. Domain-Specific Embedding Models: How to Choose?",
+          "excerpt": "By Jacky Liang December 20th, 2024"
+        }
+      ]
+    },
+    {
+      "id": "fact-007",
+      "question": "Which company or brand publishes the blog this article appears on?",
+      "category": "factual",
+      "difficulty": "easy",
+      "expected_answer": "Timescale, Inc., doing business as Tiger Data.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "General-Purpose vs. Domain-Specific Embedding Models: How to Choose?",
+          "excerpt": "2026 (c) Timescale, Inc., d/b/a Tiger Data. All rights reserved."
+        }
+      ]
+    },
+    {
+      "id": "fact-008",
+      "question": "What kind of real-world documents are used as the test data in this evaluation?",
+      "category": "factual",
+      "difficulty": "easy",
+      "expected_answer": "Real financial statements, specifically SEC filings.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "General-Purpose vs. Domain-Specific Embedding Models: How to Choose?",
+          "excerpt": "using real financial statements (SEC filings) as test data"
+        }
+      ]
+    },
+    {
+      "id": "fact-009",
+      "question": "What LLM model is used to generate the evaluation questions in the code?",
+      "category": "factual",
+      "difficulty": "medium",
+      "expected_answer": "gpt-4o-mini (via the OpenAI chat completions API).",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "The Evaluation Code",
+          "excerpt": "response = openai.chat.completions.create( model=\"gpt-4o-mini\""
+        }
+      ]
+    },
+    {
+      "id": "table-001",
+      "question": "By how many percentage points does Voyage finance-2 outperform OpenAI text-embedding-3-small on direct financial queries?",
+      "category": "table",
+      "difficulty": "medium",
+      "expected_answer": "23.75 percentage points (Voyage: 63.75% vs OpenAI: 40%).",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "How To Choose An Embedding Model",
+          "excerpt": "Direct financial queries: The specialized model showed 23.75 % higher accuracy"
+        }
+      ],
+      "notes": "Answer requires subtraction: 63.75 - 40 = 23.75pp. Do not accept rounded answers."
+    },
+    {
+      "id": "table-002",
+      "question": "What is the overall accuracy gap between the Voyage and OpenAI models?",
+      "category": "table",
+      "difficulty": "medium",
+      "expected_answer": "15.5 percentage points (Voyage 54% minus OpenAI 38.5%).",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "The Results",
+          "excerpt": "the specialized model's 15.5 % overall accuracy advantage"
+        }
+      ]
+    },
+    {
+      "id": "table-003",
+      "question": "How many text chunks and questions per chunk are used in the evaluation?",
+      "category": "table",
+      "difficulty": "medium",
+      "expected_answer": "20 text chunks are randomly selected; 20 questions are generated per chunk, giving 400 questions total.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "The Evaluation Logic",
+          "excerpt": "Randomly select 20 text chunks from the dataset. Generate 20 questions per chunk."
+        }
+      ]
+    },
+    {
+      "id": "table-004",
+      "question": "How many question types are used in the evaluation, and what are they?",
+      "category": "table",
+      "difficulty": "medium",
+      "expected_answer": "Five question types: short (under 10 words), long (detailed), direct (explicit content), implied (contextual/inferential), and unclear (ambiguous).",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "The Evaluation Logic",
+          "excerpt": "Short questions (under 10 words)... Long questions... Direct questions... Implied questions... Unclear questions"
+        }
+      ]
+    },
+    {
+      "id": "table-005",
+      "question": "What chunk size and overlap are used in the pgai Vectorizer chunking configuration?",
+      "category": "table",
+      "difficulty": "medium",
+      "expected_answer": "chunk_size of 512 tokens with a chunk_overlap of 50 tokens.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "Setting Up the Test Environment",
+          "excerpt": "chunk_size => 512, chunk_overlap => 50"
+        }
+      ]
+    },
+    {
+      "id": "table-006",
+      "question": "What accuracy did each model achieve on direct financial queries?",
+      "category": "table",
+      "difficulty": "medium",
+      "expected_answer": "Voyage reached 63.75% accuracy and OpenAI reached 40% on direct financial queries.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "The Results",
+          "excerpt": "the gap was most dramatic in direct financial queries, where Voyage reached 63.75 % accuracy compared to OpenAI's 40 %"
+        }
+      ]
+    },
+    {
+      "id": "table-007",
+      "question": "On ambiguous financial questions, what accuracy did each model achieve?",
+      "category": "table",
+      "difficulty": "medium",
+      "expected_answer": "The specialized Voyage model reached 62.5% versus OpenAI's 48.75% on ambiguous financial questions.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "The Results",
+          "excerpt": "Even with ambiguous financial questions, the specialized model maintained its edge at 62.5 % versus 48.75 %"
+        }
+      ]
+    },
+    {
+      "id": "table-008",
+      "question": "How much did the specialized model outperform on context-based financial questions?",
+      "category": "table",
+      "difficulty": "medium",
+      "expected_answer": "The specialized model outperformed by 13.75 percentage points on context-based financial questions.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "How To Choose An Embedding Model",
+          "excerpt": "Context-based financial questions: The specialized model outperformed by 13.75 %"
+        }
+      ]
+    },
+    {
+      "id": "table-009",
+      "question": "What was the approximate cost and token volume for OpenAI to process the test data?",
+      "category": "table",
+      "difficulty": "medium",
+      "expected_answer": "Under $0.01 for roughly 190,000 tokens, completed in under a minute.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "The Results",
+          "excerpt": "OpenAI completed the task in under a minute at a cost below $0.01 for roughly 190,000 tokens"
+        }
+      ]
+    },
+    {
+      "id": "table-010",
+      "question": "How many rows of SEC filings data were used in the results testing?",
+      "category": "table",
+      "difficulty": "medium",
+      "expected_answer": "About 10,000 rows of SEC filings data.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "The Results",
+          "excerpt": "Testing with about 10,000 rows of SEC filings data"
+        }
+      ]
+    },
+    {
+      "id": "table-011",
+      "question": "How many top results (TOP_K) does the vector search retrieve for each question?",
+      "category": "table",
+      "difficulty": "medium",
+      "expected_answer": "The top 10 most similar chunks are retrieved for each question.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "The Evaluation Logic",
+          "excerpt": "The evaluation retrieves the top 10 most similar chunks for each question across the embedding models."
+        }
+      ]
+    },
+    {
+      "id": "table-012",
+      "question": "By how many percentage points did Voyage lead on ambiguous queries, according to the choosing-a-model section?",
+      "category": "table",
+      "difficulty": "medium",
+      "expected_answer": "The specialized model led by 13.75 percentage points on ambiguous queries.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "How To Choose An Embedding Model",
+          "excerpt": "Ambiguous queries: Both models struggled, but specialized still led by 13.75 %"
+        }
+      ]
+    },
+    {
+      "id": "table-013",
+      "question": "What is the dimension of each embedding model being compared?",
+      "category": "table",
+      "difficulty": "easy",
+      "expected_answer": "OpenAI text-embedding-3-small is 768 dimensions and Voyage voyage-finance-2 is 1024 dimensions.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "Embedding Models Compared: General vs. Domain-Specialized",
+          "excerpt": "OpenAI's text-embedding-3-small (768 dimensions) Voyage AI's voyage-finance-2 (1,024 dimensions)"
+        }
+      ]
+    },
+    {
+      "id": "synthesis-001",
+      "question": "Based on the evaluation results, under what conditions would you choose OpenAI text-embedding-3-small over Voyage finance-2?",
+      "category": "synthesis",
+      "difficulty": "hard",
+      "expected_answer": "When processing speed and cost are the primary constraints, or when the application is not heavily focused on financial text. OpenAI's model is faster and cheaper (under $0.01 for ~190,000 tokens), while Voyage requires more resources and processing time.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "The Results",
+          "excerpt": "OpenAI completed the task in under a minute at a cost below $0.01 for roughly 190,000 tokens"
+        },
+        {
+          "page": 1,
+          "section": "How To Choose An Embedding Model",
+          "excerpt": "your choice between general and finance-specialized models should consider your needs: document volume, search patterns, accuracy requirements, and cost constraints"
+        }
+      ]
+    },
+    {
+      "id": "synthesis-002",
+      "question": "What are the stated limitations of the evaluation methodology described in this document?",
+      "category": "synthesis",
+      "difficulty": "hard",
+      "expected_answer": "Two main limitations: (1) if dataset content is too semantically similar, LLM-generated questions may not be specific enough to retrieve the source chunk; (2) the evaluation only checks binary presence in top-k results and does not assess the rank of the correct answer within those results.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "The Evaluation Logic",
+          "excerpt": "it does have its limitations... the questions generated by the large language model may not be specific enough... the evaluation does not check about the rank of the answer within the top-k"
+        }
+      ]
+    },
+    {
+      "id": "synthesis-003",
+      "question": "How does the document recommend accounting for the trade-off between accuracy and cost when choosing an embedding model?",
+      "category": "synthesis",
+      "difficulty": "hard",
+      "expected_answer": "The document recommends considering document volume and type, search requirements (specific metrics vs. deeper relationships), performance needs (latency vs. accuracy), and budget constraints (API costs, computing resources, potential savings from better search accuracy). The 15.5pp accuracy advantage of the specialized model may justify higher resource use for finance-heavy applications.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "How To Choose An Embedding Model",
+          "excerpt": "Before choosing your model, consider these practical factors: Document characteristics... Search requirements... Performance needs... Budget constraints"
+        }
+      ]
+    },
+    {
+      "id": "synthesis-004",
+      "question": "What specific prompt engineering approach is used to generate the evaluation questions, and why?",
+      "category": "synthesis",
+      "difficulty": "hard",
+      "expected_answer": "A system prompt instructs the LLM to act as an expert in financial analysis and SEC filings, generating challenging finance-specific questions that test deep understanding of financial concepts, business implications, and regulatory compliance. This is done to ensure questions are difficult enough to differentiate between general-purpose and finance-specialized models.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "The Evaluation Code",
+          "excerpt": "You are an expert in financial analysis and SEC filings. Generate challenging, finance-specific questions that test deep understanding of financial concepts, business implications, and regulatory compliance."
+        }
+      ]
+    },
+    {
+      "id": "synthesis-005",
+      "question": "Why does the document argue that pgai Vectorizer makes model bake-offs easier than a traditional setup?",
+      "category": "synthesis",
+      "difficulty": "hard",
+      "expected_answer": "Because pgai Vectorizer handles embedding creation, chunking, queue management, retries, and syncing directly inside PostgreSQL, you can spin up multiple vectorizers (one per model) using familiar SQL rather than building separate testing infrastructure or disrupting production, avoiding the need for bespoke vector databases.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "Setting Up the Test Environment",
+          "excerpt": "Using pgai Vectorizer saves you significant development time by handling embedding operations directly in PostgreSQL... Creates and updates embeddings automatically... Handles text chunking... Manages the embedding queue and retries"
+        },
+        {
+          "page": 1,
+          "section": "General-Purpose vs. Domain-Specific Embedding Models: How to Choose?",
+          "excerpt": "testing new models often means either disrupting your production environment or building a separate testing setup"
+        }
+      ]
+    },
+    {
+      "id": "synthesis-006",
+      "question": "What is the document's overall recommendation about when a finance-specialized embedding model is worth the extra cost?",
+      "category": "synthesis",
+      "difficulty": "hard",
+      "expected_answer": "For applications heavily focused on financial data, the specialized model's 15.5% overall accuracy advantage justifies the slight additional resource investment; for general or cost-sensitive use, the cheaper, faster general-purpose model may suffice.",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "The Results",
+          "excerpt": "for applications heavily focused on financial data, the specialized model's 15.5 % overall accuracy advantage justifies the slight additional resource investment"
+        }
+      ]
+    },
+    {
+      "id": "synthesis-007",
+      "question": "How does the evaluation score whether a model retrieved the correct chunk, and how is overall accuracy computed?",
+      "category": "synthesis",
+      "difficulty": "hard",
+      "expected_answer": "For each question, it does a vector search on the model's embedding table and scores binary 1 if the source chunk id appears in the TOP_K results and 0 otherwise. Overall accuracy is the total successful retrievals divided by the total number of questions (NUM_CHUNKS * NUM_QUESTIONS_PER_CHUNK).",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "The Evaluation Logic",
+          "excerpt": "Check if source_chunk_id appears in TOP_K results. Score binary: 1 if found, 0 if not found. Calculate total successful retrievals. Divide by total questions (NUM_CHUNKS * NUM_QUESTIONS_PER_CHUNK)."
+        }
+      ]
+    },
+    {
+      "id": "synthesis-008",
+      "question": "Why does the document say higher embedding dimensionality matters for financial text?",
+      "category": "synthesis",
+      "difficulty": "hard",
+      "expected_answer": "The document states that higher dimensionality helps capture complex financial relationships, which is why the higher-dimensional Voyage finance-2 (1024d) showed better financial understanding than the lower-dimensional OpenAI model (768d).",
+      "source_spans": [
+        {
+          "page": 1,
+          "section": "How To Choose An Embedding Model",
+          "excerpt": "Higher dimensionality helps capture complex financial relationships."
+        }
+      ]
+    },
+    {
+      "id": "not-in-doc-001",
+      "question": "What is the token count of the voyage-finance-2 model's maximum context window?",
+      "category": "not_in_doc",
+      "difficulty": "medium",
+      "expected_answer": "This information is not present in the document.",
+      "source_spans": [],
+      "notes": "The document mentions the model's dimension (1024) but not its context window size."
+    },
+    {
+      "id": "not-in-doc-002",
+      "question": "What is the pricing per 1M tokens for Voyage AI's voyage-finance-2 model?",
+      "category": "not_in_doc",
+      "difficulty": "easy",
+      "expected_answer": "This information is not present in the document.",
+      "source_spans": [],
+      "notes": "The document mentions OpenAI cost (<$0.01 for ~190k tokens) but gives no Voyage pricing."
+    },
+    {
+      "id": "not-in-doc-003",
+      "question": "Which specific version of PostgreSQL was used in the pgai Vectorizer test environment?",
+      "category": "not_in_doc",
+      "difficulty": "easy",
+      "expected_answer": "This information is not present in the document.",
+      "source_spans": [],
+      "notes": "The document discusses pgai Vectorizer setup but does not specify the PostgreSQL version."
+    },
+    {
+      "id": "not-in-doc-004",
+      "question": "What F1 score did each embedding model achieve on the evaluation?",
+      "category": "not_in_doc",
+      "difficulty": "medium",
+      "expected_answer": "This information is not present in the document.",
+      "source_spans": [],
+      "notes": "The document reports binary top-k accuracy only; it never reports precision, recall, or F1."
+    },
+    {
+      "id": "not-in-doc-005",
+      "question": "How long did the Voyage finance-2 model take, in exact minutes and seconds, to process the test data?",
+      "category": "not_in_doc",
+      "difficulty": "medium",
+      "expected_answer": "This information is not present in the document.",
+      "source_spans": [],
+      "notes": "The document says Voyage took 'a few minutes' but gives no exact timing."
+    },
+    {
+      "id": "not-in-doc-006",
+      "question": "What embedding model does this document recommend for healthcare or legal text specifically?",
+      "category": "not_in_doc",
+      "difficulty": "medium",
+      "expected_answer": "This information is not present in the document.",
+      "source_spans": [],
+      "notes": "The intro mentions healthcare/legal as example domains but the evaluation and recommendations are finance-only."
+    }
+  ]
+}

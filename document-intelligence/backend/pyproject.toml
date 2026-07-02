@@ -32,6 +32,15 @@ dev = [
     "httpx>=0.27.0",
     "pre-commit>=3.8.0",
 ]
+# Optional, NON-default extra. RAGAS is heavy and pulls in a live LLM/embedding
+# judge, so it is intentionally kept out of the default and dev installs to keep
+# CI hermetic. Enable only for offline metric bake-offs:
+#   uv pip install -e '.[eval-ragas]'   (then export OPENAI_API_KEY=...)
+#   python eval/run_eval.py --full --scorer ragas
+eval-ragas = [
+    "ragas>=0.2.0",
+    "datasets>=2.19.0",
+]
 
 [build-system]
 requires = ["hatchling"]
