@@ -31,7 +31,9 @@ def _in_venv() -> bool:
     )
 
 
-if not _in_venv():
+# Only re-launch when invoked as a script (python eval/run_eval.py). Importing
+# this module (e.g. from tests) must never re-exec or call sys.exit.
+if __name__ == "__main__" and not _in_venv():
     venv_py = _VENV_PYTHON_WIN if _VENV_PYTHON_WIN.exists() else _VENV_PYTHON_UNIX
     if venv_py.exists():
         result = subprocess.run([str(venv_py), __file__] + sys.argv[1:])
