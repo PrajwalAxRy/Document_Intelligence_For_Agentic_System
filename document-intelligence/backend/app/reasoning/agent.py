@@ -1,0 +1,297 @@
+"""Part B agent orchestrator — a tool-calling loop with grounded, cited output (Milestone 4.4).
+
+This is the substrate that ties the reasoning layers together. Given an analyst
+question the agent:
+
+  1. plans retrieval by calling provenance-bearing tools (:mod:`app.reasoning.tools`)
+     over the native LLM tool-use loop (:func:`app.core.llm.tool_call`);
+  2. accumulates every tool result WITH its provenance (document
+     :class:`SearchResult` objects and, separately, web results);
+  3. lets the model compose a final answer as one cited claim per line;
+  4. runs that answer through :func:`app.reasoning.grounding.ground_answer` so
+     every surviving claim is cited to a retrieved span or dropped — and
+     abstention stays a first-class outcome.
+
+Non-negotiables enforced here
+-----------------------------
+- **Loop guard / tool budget.** A hard cap (``agent_max_tool_calls``) on total
+  tool calls plus a max-iterations guard: on exceeding budget the agent stops
+  gracefully — it forces a final compose from the evidence gathered, then grounds
+  it (which may abstain). It never runs away.
+- **ALL arithmetic via the calculator.** The ``calculate`` tool is the only
+  arithmetic path; the loop never lets the model emit free-hand numbers into the
+  grounded answer (ungrounded claims are dropped by the grounding layer).
+- **Web = distinct source class.** Web results are collected separately and only
+  attached as ``source_class=web`` citations AFTER document grounding. They are
+  never fed to :func:`ground_answer` as document evidence and can never override a
+  document fact.
+- **Provenance on every tool result.** Each call is recorded in the audit trail
+  with a compact provenance summary.
+
+The LLM is reached only through :func:`app.core.llm.tool_call` / ``complete``, so
+tests drive the whole loop deterministically by monkeypatching those.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from app.core import llm
+from app.core.config import Settings, get_settings
+from app.core.logging import get_logger
+from app.models.agent import AgentAnswer, ToolCallRecord
+from app.models.grounding import Citation, GroundedAnswer, SourceClass
+from app.models.retrieval import SearchResult
+from app.reasoning import grounding
+from app.reasoning.tools import (
+    TOOL_DEFINITIONS,
+    ToolContext,
+    ToolOutput,
+    WebResult,
+    dispatch,
+    web_citation,
+)
+
+log = get_logger(__name__)
+
+
+_SYSTEM_PROMPT = """\
+You are a meticulous financial-document analyst agent answering questions about a
+Red Herring Prospectus (RHP). You have retrieval, table-QA, calculator, entity,
+cross-reference, and web-search tools.
+
+Rules you MUST follow:
+- Ground every claim in retrieved document evidence. Search first; do not answer
+  from memory.
+- BM25 (search_bm25) is co-primary with semantic search — prefer it for exact
+  tokens (ISINs, regulation numbers, dates, names).
+- NEVER do arithmetic yourself. Use the `calculate` tool (or `calculate_from_table`
+  for values read from a table). Emitting a computed number without the calculator
+  is forbidden.
+- Web search is a SEPARATE source class. It must NEVER override a document fact.
+  If the web contradicts the document, the document is authoritative; label any
+  web-sourced statement as coming from the web.
+- If the document does not support an answer, say you don't know. Abstaining is a
+  valid, preferred outcome over guessing.
+
+When you have gathered enough evidence, STOP calling tools and write the final
+answer as ONE CLAIM PER LINE, each line ending with its supporting chunk id
+marker(s) in square brackets, exactly like:
+
+  Revenue grew 24% in FY23. [chunk-12]
+  The company operates three plants. [chunk-4][chunk-7]
+
+Only cite chunk ids that appeared in tool results. A line with no citation will be
+dropped.
+"""
+
+_FORCE_ANSWER_INSTRUCTION = (
+    "You have reached the tool-call budget. Do NOT call any more tools. "
+    "Write the final answer now as one cited claim per line using only the "
+    "evidence already gathered, or state that you don't know."
+)
+
+
+def _record(output: ToolOutput, name: str, arguments: dict[str, Any]) -> ToolCallRecord:
+    return ToolCallRecord(
+        tool_name=name,
+        arguments=arguments,
+        provenance_summary=output.provenance_summary,
+        ok=output.ok,
+        error=output.error,
+    )
+
+
+def _tool_result_message(name: str, output: ToolOutput) -> dict[str, str]:
+    """Render a tool result back into the transcript, retaining provenance."""
+    body = output.text or "(no result)"
+    return {"role": "user", "content": f"[tool:{name} result]\n{body}"}
+
+
+def _dedupe_results(results: list[SearchResult]) -> list[SearchResult]:
+    seen: set[str] = set()
+    unique: list[SearchResult] = []
+    for r in results:
+        if r.chunk_id not in seen:
+            seen.add(r.chunk_id)
+            unique.append(r)
+    return unique
+
+
+def _doc_chunk_ids(results: list[SearchResult]) -> set[str]:
+    return {r.chunk_id for r in results}
+
+
+def _attach_web_citations(
+    grounded: GroundedAnswer,
+    web_results: list[WebResult],
+) -> list[Citation]:
+    """Collect all citations, keeping web facts as a distinct, non-overriding class.
+
+    Document citations come first (authoritative); web citations are appended as
+    ``source_class=web`` supplementary context. Web items never replace or mutate a
+    document citation — precedence is structural, not stylistic.
+    """
+    citations: list[Citation] = []
+    for claim in grounded.claims:
+        citations.extend(claim.citations)
+    # Only surface web citations when there is a grounded document answer to
+    # supplement, and only if the model actually consulted the web. This keeps web
+    # facts strictly supplementary — they can never stand in for a missing document
+    # answer nor override one.
+    if not grounded.abstained and web_results:
+        for i, wr in enumerate(web_results):
+            citations.append(web_citation(wr, i))
+    return citations
+
+
+def run_agent(
+    question: str,
+    ctx: ToolContext,
+    *,
+    settings: Settings | None = None,
+    system: str | None = None,
+    model: str | None = None,
+) -> AgentAnswer:
+    """Answer ``question`` about a document version via a guarded tool-calling loop.
+
+    Args:
+        question: The analyst's question.
+        ctx: Injected tool context (chunk_map, indexes, tree, entities, tables,
+            web provider) — see :class:`app.reasoning.tools.ToolContext`.
+        settings: Optional settings override (for the tool budget / model).
+        system: Optional system-prompt override (defaults to the agent prompt).
+        model: Optional model override.
+
+    Returns:
+        A fully-structured :class:`AgentAnswer` — grounded claims or a first-class
+        abstention, the citation set (document + separately-classed web), the
+        tool-call trace, and loop-guard bookkeeping.
+    """
+    cfg = settings or get_settings()
+    budget = cfg.agent_max_tool_calls
+    # One extra iteration beyond the budget so the model gets a chance to compose a
+    # final answer after being told to stop.
+    max_iterations = budget + 1
+
+    messages: list[dict[str, str]] = [{"role": "user", "content": question}]
+    sys_prompt = system or _SYSTEM_PROMPT
+
+    doc_results: list[SearchResult] = []
+    web_results: list[WebResult] = []
+    trace: list[ToolCallRecord] = []
+    tool_calls_used = 0
+    budget_exceeded = False
+    final_text: str | None = None
+
+    for iteration in range(max_iterations):
+        forced = tool_calls_used >= budget
+        if forced:
+            budget_exceeded = True
+            messages.append({"role": "user", "content": _FORCE_ANSWER_INSTRUCTION})
+
+        try:
+            response = llm.tool_call(
+                messages,
+                TOOL_DEFINITIONS,
+                system=sys_prompt,
+                model=model,
+                settings=cfg,
+            )
+        except Exception as exc:  # LLM unavailable — degrade to abstention, don't crash.
+            log.warning("agent_tool_call_failed", error=str(exc), iteration=iteration)
+            break
+
+        # A plain string means the model composed a final answer.
+        if isinstance(response, str):
+            final_text = response
+            break
+
+        # Otherwise the model called a tool.
+        name = response.get("tool_name", "")
+        arguments = response.get("arguments", {}) or {}
+        if not isinstance(arguments, dict):
+            arguments = {}
+
+        # If we were forcing an answer but the model tried another tool, stop and
+        # compose from the evidence we already have — the guard must bite.
+        if forced:
+            log.info("agent_budget_forced_stop", tool=name)
+            break
+
+        output = dispatch(name, ctx, arguments)
+        tool_calls_used += 1
+        trace.append(_record(output, name, arguments))
+
+        doc_results.extend(output.results)
+        web_results.extend(output.web_results)
+
+        # Append the model's own tool-call turn and our result so the transcript
+        # stays coherent for the next round.
+        messages.append({"role": "assistant", "content": f"[calling tool {name}]"})
+        messages.append(_tool_result_message(name, output))
+
+    doc_results = _dedupe_results(doc_results)
+
+    # If the loop ended without a composed answer (LLM error, or the guard bit on a
+    # tool attempt), do a single final compose from the gathered evidence.
+    if final_text is None:
+        final_text = _compose_fallback(question, doc_results, sys_prompt, model, cfg)
+
+    grounded = grounding.ground_answer(final_text, doc_results, request=question)
+    citations = _attach_web_citations(grounded, web_results)
+
+    log.info(
+        "agent_done",
+        question_len=len(question),
+        tool_calls_used=tool_calls_used,
+        budget_exceeded=budget_exceeded,
+        abstained=grounded.abstained,
+        doc_citations=sum(1 for c in citations if c.source_class == SourceClass.document),
+        web_citations=sum(1 for c in citations if c.source_class == SourceClass.web),
+    )
+
+    return AgentAnswer(
+        question=question,
+        answer_text=grounded.answer_text,
+        grounded=grounded,
+        citations=citations,
+        tool_calls=trace,
+        abstained=grounded.abstained,
+        tool_calls_used=tool_calls_used,
+        budget_exceeded=budget_exceeded,
+    )
+
+
+def _compose_fallback(
+    question: str,
+    doc_results: list[SearchResult],
+    system: str,
+    model: str | None,
+    cfg: Settings,
+) -> str:
+    """Compose a final answer from gathered evidence when the loop stopped early.
+
+    Used when the guard bit on a tool attempt or the LLM tool-call round errored.
+    Returns an empty string on failure — the grounding layer then abstains rather
+    than fabricating.
+    """
+    if not doc_results:
+        return ""
+    evidence = "\n".join(f"[{r.chunk_id}] {r.text.strip()[:400]}" for r in doc_results[:12])
+    prompt = (
+        f"Question: {question}\n\n"
+        f"Evidence passages (cite by [chunk_id]):\n{evidence}\n\n"
+        "Write the final answer now as one cited claim per line, using only the "
+        "evidence above. If it does not answer the question, say you don't know."
+    )
+    try:
+        return llm.complete(
+            [{"role": "user", "content": prompt}],
+            system=system,
+            model=model,
+            settings=cfg,
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        log.warning("agent_compose_fallback_failed", error=str(exc))
+        return ""

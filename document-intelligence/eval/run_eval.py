@@ -22,11 +22,13 @@ _BACKEND = _REPO_ROOT / "backend"
 _VENV_PYTHON_WIN = _BACKEND / ".venv" / "Scripts" / "python.exe"
 _VENV_PYTHON_UNIX = _BACKEND / ".venv" / "bin" / "python"
 
+
 # Re-launch under the backend venv if we're not already inside it
 def _in_venv() -> bool:
     return hasattr(sys, "real_prefix") or (
         hasattr(sys, "base_prefix") and sys.base_prefix != sys.prefix
     )
+
 
 if not _in_venv():
     venv_py = _VENV_PYTHON_WIN if _VENV_PYTHON_WIN.exists() else _VENV_PYTHON_UNIX
@@ -37,7 +39,7 @@ if not _in_venv():
 # Make backend importable from repo root
 sys.path.insert(0, str(_BACKEND))
 
-from app.models.eval import (
+from app.models.eval import (  # noqa: E402  (import after sys.path bootstrap, by design)
     EvalReport,
     GenerationMetrics,
     GoldenItem,
@@ -65,12 +67,15 @@ def _dummy_pipeline(question: str, item: GoldenItem) -> ItemResult:
         category=item.category,
         predicted_answer="[dummy pipeline — no real answer]" if not abstained else None,
         abstained=abstained,
-        retrieval=RetrievalMetrics(precision_at_k=None, recall_at_k=None, mrr_at_k=None),
+        retrieval=RetrievalMetrics(
+            precision_at_k=None, recall_at_k=None, mrr_at_k=None
+        ),
         generation=GenerationMetrics(faithfulness=None, citation_coverage=None),
     )
 
 
 # ── Retrieval pipeline ────────────────────────────────────────────────────────
+
 
 def _make_retrieval_pipeline(rerank: bool = False):  # type: ignore[no-untyped-def]
     """Build a retrieval pipeline function bound to the doc_version in the golden set.
@@ -88,17 +93,19 @@ def _make_retrieval_pipeline(rerank: bool = False):  # type: ignore[no-untyped-d
         if _state.get("ready"):
             return True
         try:
-            from app.indexing.bm25 import BM25Index
             from app.retrieval.sparse import build_bm25_index
 
             sample_txt = Path(__file__).parent / "sample_docs" / "tiger.txt"
             if not sample_txt.exists():
-                print("  [WARN] eval/sample_docs/tiger.txt not found — retrieval pipeline unavailable")
+                print(
+                    "  [WARN] eval/sample_docs/tiger.txt not found — retrieval pipeline unavailable"
+                )
                 return False
 
             text = sample_txt.read_text(encoding="utf-8", errors="ignore")
             # Build a minimal chunk_map from the raw text (paragraph-split)
             from app.models.chunks import Chunk, ChunkMetadata, ChunkType
+
             paragraphs = [p.strip() for p in text.split("\n\n") if len(p.strip()) > 50]
             chunks: list[Chunk] = []
             for i, para in enumerate(paragraphs):
@@ -117,7 +124,9 @@ def _make_retrieval_pipeline(rerank: bool = False):  # type: ignore[no-untyped-d
             _state["bm25_index"] = idx
             _state["chunk_map"] = {c.chunk_id: c for c in chunks}
             _state["ready"] = True
-            print(f"  [INFO] Retrieval pipeline ready — {len(chunks)} chunks from sample doc")
+            print(
+                f"  [INFO] Retrieval pipeline ready — {len(chunks)} chunks from sample doc"
+            )
             return True
         except Exception as exc:
             print(f"  [WARN] Could not initialise retrieval pipeline: {exc}")
@@ -148,7 +157,8 @@ def _make_retrieval_pipeline(rerank: bool = False):  # type: ignore[no-untyped-d
         mrr = 0.0
         for rank, r in enumerate(results, start=1):
             if any(
-                r.metadata.page_start <= s.page <= r.metadata.page_end for s in gold_spans
+                r.metadata.page_start <= s.page <= r.metadata.page_end
+                for s in gold_spans
             ):
                 mrr = 1.0 / rank
                 break
@@ -204,9 +214,113 @@ def _make_retrieval_pipeline(rerank: bool = False):  # type: ignore[no-untyped-d
     return pipeline
 
 
+# ── Agent pipeline ────────────────────────────────────────────────────────────
+
+
+def _make_agent_pipeline():  # type: ignore[no-untyped-def]
+    """Build the Part B agent pipeline (Milestone 4.4), bound to the sample doc.
+
+    Runs the full tool-calling agent end-to-end over an in-memory chunk_map + BM25
+    index built from the sample document. Degrades gracefully with no live LLM key
+    or Qdrant: the agent's tool loop catches an LLM failure and abstains, and dense
+    search failures fall back to BM25 — so the harness always completes. Items that
+    error are marked ``error``; abstentions are marked ``abstained`` (correct for
+    not_in_doc items).
+    """
+    _state: dict[str, object] = {}
+
+    def _init() -> bool:
+        if _state.get("ready"):
+            return True
+        try:
+            from app.core.config import get_settings
+            from app.models.chunks import Chunk, ChunkMetadata, ChunkType
+            from app.reasoning.tools import ToolContext
+            from app.retrieval.sparse import build_bm25_index
+
+            sample_txt = Path(__file__).parent / "sample_docs" / "tiger.txt"
+            if not sample_txt.exists():
+                print(
+                    "  [WARN] eval/sample_docs/tiger.txt not found — agent pipeline unavailable"
+                )
+                return False
+
+            text = sample_txt.read_text(encoding="utf-8", errors="ignore")
+            paragraphs = [p.strip() for p in text.split("\n\n") if len(p.strip()) > 50]
+            chunks: list[Chunk] = []
+            for i, para in enumerate(paragraphs):
+                meta = ChunkMetadata(
+                    doc_id="tiger",
+                    doc_version="v1",
+                    parser="text",
+                    page_start=max(1, i // 3 + 1),
+                    page_end=max(1, i // 3 + 1),
+                    node_id=f"n{i}",
+                    content_type=ChunkType.text,
+                    char_count=len(para),
+                )
+                chunks.append(Chunk(chunk_id=f"p{i}", text=para, metadata=meta))
+
+            chunk_map = {c.chunk_id: c for c in chunks}
+            ctx = ToolContext(
+                doc_version="v1",
+                settings=get_settings(),
+                chunk_map=chunk_map,
+                bm25_index=build_bm25_index(chunks),
+            )
+            _state["ctx"] = ctx
+            _state["ready"] = True
+            print(
+                f"  [INFO] Agent pipeline ready — {len(chunks)} chunks from sample doc"
+            )
+            return True
+        except Exception as exc:
+            print(f"  [WARN] Could not initialise agent pipeline: {exc}")
+            return False
+
+    def pipeline(question: str, item: GoldenItem) -> ItemResult:
+        if not _init():
+            return ItemResult(
+                item_id=item.id,
+                category=item.category,
+                error="agent pipeline not initialised",
+            )
+
+        from app.reasoning.agent import run_agent
+
+        try:
+            answer = run_agent(question, _state["ctx"])  # type: ignore[arg-type]
+        except Exception as exc:
+            return ItemResult(item_id=item.id, category=item.category, error=str(exc))
+
+        retrieved_spans = [
+            SourceSpan(page=c.page_start, section=c.section)
+            for c in answer.citations
+            if c.page_start is not None
+        ]
+        coverage = 0.0 if answer.abstained else 1.0
+        return ItemResult(
+            item_id=item.id,
+            category=item.category,
+            predicted_answer=None if answer.abstained else answer.answer_text,
+            retrieved_spans=retrieved_spans,
+            abstained=answer.abstained,
+            generation=GenerationMetrics(citation_coverage=coverage),
+            metadata={
+                "tool_calls_used": answer.tool_calls_used,
+                "budget_exceeded": answer.budget_exceeded,
+                "web_citations": sum(
+                    1 for c in answer.citations if c.source_class.value == "web"
+                ),
+            },
+        )
+
+    return pipeline
+
+
 PIPELINES: dict[str, object] = {
     "dummy": _dummy_pipeline,
-    # retrieval pipeline is built lazily in main() to pick up the --rerank flag
+    # retrieval + agent pipelines are built lazily in main()
 }
 
 
@@ -215,8 +329,14 @@ PIPELINES: dict[str, object] = {
 
 def _compute_retrieval_metrics(results: list[ItemResult]) -> RetrievalMetrics:
     """Aggregate retrieval metrics over all results that have them."""
-    p_vals = [r.retrieval.precision_at_k for r in results if r.retrieval.precision_at_k is not None]
-    r_vals = [r.retrieval.recall_at_k for r in results if r.retrieval.recall_at_k is not None]
+    p_vals = [
+        r.retrieval.precision_at_k
+        for r in results
+        if r.retrieval.precision_at_k is not None
+    ]
+    r_vals = [
+        r.retrieval.recall_at_k for r in results if r.retrieval.recall_at_k is not None
+    ]
     m_vals = [r.retrieval.mrr_at_k for r in results if r.retrieval.mrr_at_k is not None]
 
     return RetrievalMetrics(
@@ -228,8 +348,16 @@ def _compute_retrieval_metrics(results: list[ItemResult]) -> RetrievalMetrics:
 
 def _compute_generation_metrics(results: list[ItemResult]) -> GenerationMetrics:
     """Aggregate generation metrics over all results that have them."""
-    f_vals = [r.generation.faithfulness for r in results if r.generation.faithfulness is not None]
-    c_vals = [r.generation.citation_coverage for r in results if r.generation.citation_coverage is not None]
+    f_vals = [
+        r.generation.faithfulness
+        for r in results
+        if r.generation.faithfulness is not None
+    ]
+    c_vals = [
+        r.generation.citation_coverage
+        for r in results
+        if r.generation.citation_coverage is not None
+    ]
 
     return GenerationMetrics(
         faithfulness=sum(f_vals) / len(f_vals) if f_vals else None,
@@ -316,16 +444,19 @@ def main() -> None:
     args = parser.parse_args()
 
     golden = load_golden_set(args.golden)
-    print(f"Loaded golden set v{golden.version} with {len(golden.items)} items from '{golden.source_document}'")
+    print(
+        f"Loaded golden set v{golden.version} with {len(golden.items)} items from '{golden.source_document}'"
+    )
 
     rerank = args.rerank == "on"
 
-    # Register the retrieval pipeline (bound to the current rerank flag)
+    # Register the retrieval pipeline (bound to the current rerank flag) + agent.
     PIPELINES["retrieval"] = _make_retrieval_pipeline(rerank=rerank)
+    PIPELINES["agent"] = _make_agent_pipeline()
 
     pipelines_to_run: list[str]
     if args.full:
-        pipelines_to_run = ["dummy", "retrieval"]
+        pipelines_to_run = ["dummy", "retrieval", "agent"]
     else:
         pipelines_to_run = [args.pipeline]
 
@@ -341,11 +472,17 @@ def main() -> None:
         print(f"  Items: {report.total_items}")
         print(f"  By category: {report.by_category}")
         if report.retrieval.precision_at_k is not None:
-            print(f"  Precision@k={report.retrieval.k}: {report.retrieval.precision_at_k:.3f}")
+            print(
+                f"  Precision@k={report.retrieval.k}: {report.retrieval.precision_at_k:.3f}"
+            )
         if report.retrieval.recall_at_k is not None:
-            print(f"  Recall@k={report.retrieval.k}:    {report.retrieval.recall_at_k:.3f}")
+            print(
+                f"  Recall@k={report.retrieval.k}:    {report.retrieval.recall_at_k:.3f}"
+            )
         if report.retrieval.mrr_at_k is not None:
-            print(f"  MRR@k={report.retrieval.k}:       {report.retrieval.mrr_at_k:.3f}")
+            print(
+                f"  MRR@k={report.retrieval.k}:       {report.retrieval.mrr_at_k:.3f}"
+            )
         print(f"  Report written: {out_path}")
 
 

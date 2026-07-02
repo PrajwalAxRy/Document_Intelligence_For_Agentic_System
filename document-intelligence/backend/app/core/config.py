@@ -59,6 +59,18 @@ class Settings(BaseSettings):
         alias="POSTGRES_DSN",
     )
 
+    # --- Web search (agent tool) ---
+    # Off by default: the system must run with no web key. Web-sourced facts are a
+    # DISTINCT cited source class and must never silently override document facts.
+    web_search_enabled: bool = False
+    web_search_provider: str = "null"  # swappable; "null" returns no results
+
+    # --- Agent orchestrator ---
+    # Hard cap on total tool calls per question — the loop guard against runaway
+    # tool use. On exceeding the budget the agent stops gracefully (answers from
+    # gathered evidence or abstains) rather than looping forever.
+    agent_max_tool_calls: int = 12
+
     # --- Feature flags ---
     hyde_enabled: bool = False  # off by default — fabricates numbers on financial docs
 
