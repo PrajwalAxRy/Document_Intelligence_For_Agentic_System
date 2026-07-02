@@ -1,0 +1,352 @@
+"""Tests for Milestone 4.3 — Part A summarization service.
+
+Run with ``pytest -k summarization``. Hermetic: no API keys, no infra. The LLM
+composition call is monkeypatched so it emits a fixed JSON payload; the
+faithfulness/provenance/coverage checks are pure and need no mocking. We assert
+on structure, citations, coverage, and drill-back — never on nondeterministic
+prose.
+
+Coverage (maps to the milestone DoD):
+- an exec summary is assembled from a hand-built store with every substantive
+  claim cited (coverage == 1.0 on a clean fixture);
+- a claim not supported by any underlying summary is dropped (faithfulness);
+- an uncited (no page/section) claim is dropped;
+- the citation-coverage metric reflects a dropped claim;
+- drill-back: section ``source_node_ids`` resolve to real nodes in the fixture.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from app.models.summaries import (
+    CitedClaim,
+    HierarchicalSummaryStore,
+    Summary,
+    SummaryLevel,
+)
+from app.reasoning import summarizer
+
+# ── Fixture: a small but complete hierarchical summary store ───────────────────
+
+# Node ids used across the fixture (these are the tree nodes drill-back resolves to).
+_CH1_NODE = "node-ch1"
+_CH1_SEC1 = "node-ch1-sec1"
+_CH2_NODE = "node-ch2"
+_DOC_NODE = "node-root"
+
+
+def _store() -> HierarchicalSummaryStore:
+    section = Summary(
+        summary_id="sec-1",
+        doc_version="v1",
+        level=SummaryLevel.section,
+        node_id=_CH1_SEC1,
+        title="Objects of the Issue",
+        text="The company will use IPO proceeds to repay debt and fund capex.",
+        cited_claims=[
+            CitedClaim(
+                text="The company will use IPO proceeds to repay debt.",
+                page=12,
+                section="Objects of the Issue",
+            ),
+        ],
+        source_node_ids=[_CH1_SEC1],
+    )
+    chapter1 = Summary(
+        summary_id="chap-1",
+        doc_version="v1",
+        level=SummaryLevel.chapter,
+        node_id=_CH1_NODE,
+        title="Issue Details",
+        text="Covers the objects of the issue and the price band.",
+        cited_claims=[
+            CitedClaim(
+                text="The company will use IPO proceeds to repay debt.",
+                page=12,
+                section="Objects of the Issue",
+            ),
+            CitedClaim(
+                text="The price band is set at 500 to 520 rupees per share.",
+                page=8,
+                section="Issue Details",
+            ),
+        ],
+        source_node_ids=[_CH1_NODE, _CH1_SEC1],
+        child_summary_ids=["sec-1"],
+    )
+    chapter2 = Summary(
+        summary_id="chap-2",
+        doc_version="v1",
+        level=SummaryLevel.chapter,
+        node_id=_CH2_NODE,
+        title="Financial Information",
+        text="Summarises revenue and profitability.",
+        cited_claims=[
+            CitedClaim(
+                text="Total revenue was 100 crore in FY23.",
+                page=42,
+                section="Financial Information",
+            ),
+        ],
+        source_node_ids=[_CH2_NODE],
+    )
+    doc = Summary(
+        summary_id="doc-1",
+        doc_version="v1",
+        level=SummaryLevel.document,
+        node_id=_DOC_NODE,
+        title="rhp.pdf",
+        text="An IPO prospectus covering issue details and financials.",
+        cited_claims=[],
+        source_node_ids=[_DOC_NODE],
+        child_summary_ids=["chap-1", "chap-2"],
+    )
+    store = HierarchicalSummaryStore(doc_version="v1")
+    for s in (section, chapter1, chapter2, doc):
+        store.summaries[s.node_id] = s
+    return store
+
+
+def _mock_compose(monkeypatch: pytest.MonkeyPatch, payload: dict[str, object]) -> None:
+    """Force the LLM composition to return a fixed JSON payload."""
+
+    def fake(*_args: object, **_kwargs: object) -> str:
+        return json.dumps(payload)
+
+    monkeypatch.setattr(summarizer, "complete", fake)
+
+
+# ── Clean fixture: every substantive claim cited → coverage == 1.0 ────────────
+
+
+def test_summarization_clean_fixture_full_coverage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = {
+        "overview": "The prospectus covers issue details and financials.",
+        "sections": [
+            {
+                "title": "Issue Details",
+                "text": "Objects of the issue and price band.",
+                "cited_claims": [
+                    {
+                        "text": "The company will use IPO proceeds to repay debt.",
+                        "page": 12,
+                        "section": "Objects of the Issue",
+                    },
+                    {
+                        "text": "The price band is set at 500 to 520 rupees per share.",
+                        "page": 8,
+                        "section": "Issue Details",
+                    },
+                ],
+            },
+            {
+                "title": "Financial Information",
+                "text": "Revenue and profitability.",
+                "cited_claims": [
+                    {
+                        "text": "Total revenue was 100 crore in FY23.",
+                        "page": 42,
+                        "section": "Financial Information",
+                    },
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(_store())
+
+    assert exec_summary.doc_version == "v1"
+    assert len(exec_summary.sections) == 2
+    assert exec_summary.text  # overview prose is carried
+    # Every substantive claim is cited.
+    assert exec_summary.cited_claims
+    assert all(
+        (c.page is not None) or (c.section and c.section.strip()) for c in exec_summary.cited_claims
+    )
+    assert exec_summary.citation_coverage == pytest.approx(1.0)
+    assert not exec_summary.dropped_claims
+
+
+# ── Faithfulness: a claim not supported by any underlying summary is dropped ──
+
+
+def test_summarization_unsupported_claim_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Revenue.",
+                "cited_claims": [
+                    {
+                        "text": "Total revenue was 100 crore in FY23.",
+                        "page": 42,
+                        "section": "Financial Information",
+                    },
+                    # Fabricated: nothing in the store supports a dividend claim.
+                    {
+                        "text": "The company declared a 40 percent dividend in FY23.",
+                        "page": 99,
+                        "section": "Dividends",
+                    },
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(_store())
+
+    kept = {c.text for c in exec_summary.cited_claims}
+    dropped = {c.text for c in exec_summary.dropped_claims}
+    assert "Total revenue was 100 crore in FY23." in kept
+    assert "The company declared a 40 percent dividend in FY23." in dropped
+    # The fabricated claim never survives into the exec summary.
+    assert "dividend" not in " ".join(kept)
+
+
+# ── Provenance: an uncited claim (no page/section) is dropped ─────────────────
+
+
+def test_summarization_uncited_claim_dropped_and_coverage_reflects_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Issue Details",
+                "text": "Objects.",
+                "cited_claims": [
+                    {
+                        "text": "The company will use IPO proceeds to repay debt.",
+                        "page": 12,
+                        "section": "Objects of the Issue",
+                    },
+                    # Present in the pool by text but stripped of any citation.
+                    {
+                        "text": "The price band is set at 500 to 520 rupees per share.",
+                        "page": None,
+                        "section": None,
+                    },
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(_store())
+
+    # Only the cited claim survives; coverage stays 1.0 because the uncited one
+    # was dropped rather than kept-uncited (no ungrounded claim survives).
+    assert len(exec_summary.cited_claims) == 1
+    assert len(exec_summary.dropped_claims) == 1
+    assert exec_summary.dropped_claims[0].page is None
+    assert exec_summary.citation_coverage == pytest.approx(1.0)
+
+
+# ── Coverage is a real fraction of the surviving substantive claims ───────────
+
+
+def test_summarization_coverage_metric_over_survivors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # One cited survivor + one substantive claim whose section is blank -> the
+    # blank one is dropped for lacking provenance, so all *survivors* are cited.
+    claims = [
+        CitedClaim(text="Total revenue was 100 crore in FY23.", page=42, section="F"),
+        CitedClaim(text="A long substantive uncited sentence here.", page=None, section=""),
+    ]
+    assert summarizer.citation_coverage(claims) == pytest.approx(0.5)
+    assert summarizer.citation_coverage([claims[0]]) == pytest.approx(1.0)
+    # Empty / all-trivial claim sets are vacuously covered.
+    assert summarizer.citation_coverage([]) == pytest.approx(1.0)
+
+
+# ── "Omitted for space" is not counted as a substantive claim ─────────────────
+
+
+def test_summarization_omission_not_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Issue Details",
+                "text": "omitted for space",
+                "cited_claims": [
+                    {"text": "omitted for space", "page": None, "section": None},
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(_store())
+    # The omission marker is neither kept nor dropped as a claim.
+    assert not exec_summary.cited_claims
+    assert not exec_summary.dropped_claims
+    assert exec_summary.citation_coverage == pytest.approx(1.0)
+
+
+# ── Drill-back: section source_node_ids resolve to real nodes in the fixture ──
+
+
+def test_summarization_drillback_resolves_to_real_nodes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Issue Details",
+                "text": "Objects.",
+                "cited_claims": [
+                    {
+                        "text": "The company will use IPO proceeds to repay debt.",
+                        "page": 12,
+                        "section": "Objects of the Issue",
+                    },
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    store = _store()
+    exec_summary = summarizer.build_executive_summary(store)
+
+    section = exec_summary.sections[0]
+    assert section.source_summary_id == "chap-1"
+    assert section.source_node_ids  # non-empty
+    # Every drill-back id resolves to a real node in the underlying store.
+    for nid in section.source_node_ids:
+        assert nid in store.summaries
+    # The exec summary aggregates resolvable source node ids too.
+    assert _CH1_NODE in exec_summary.source_node_ids
+    for nid in exec_summary.source_node_ids:
+        assert nid in store.summaries
+
+
+# ── Malformed LLM output does not fabricate ───────────────────────────────────
+
+
+def test_summarization_malformed_llm_output_is_safe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake(*_args: object, **_kwargs: object) -> str:
+        return "not json at all"
+
+    monkeypatch.setattr(summarizer, "complete", fake)
+
+    exec_summary = summarizer.build_executive_summary(_store())
+    assert exec_summary.text == ""
+    assert not exec_summary.sections
+    assert not exec_summary.cited_claims
+    assert exec_summary.citation_coverage == pytest.approx(1.0)  # vacuously
