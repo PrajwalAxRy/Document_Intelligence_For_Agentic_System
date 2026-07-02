@@ -1,0 +1,7 @@
+# Keep the frontend build context lean; deps are installed fresh via `npm ci`.
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+.env
+.env.local

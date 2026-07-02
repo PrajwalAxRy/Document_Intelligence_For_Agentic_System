@@ -1,5 +1,3 @@
-version: "3.9"
-
 services:
   qdrant:
     image: qdrant/qdrant:v1.13.0
@@ -31,6 +29,53 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+
+  # FastAPI backend (Milestone 5.4). Waits for Qdrant + Postgres to report
+  # healthy before starting so the app never races a not-yet-ready store. Hosts
+  # are the compose SERVICE names (qdrant / postgres) on the shared network.
+  #
+  # ANTHROPIC_API_KEY is required at startup (the config validator enforces it
+  # when llm_provider=anthropic). Supply it via the host environment or an
+  # infra/.env file; it is NOT baked into the image or committed. Without a key
+  # the app will refuse to boot by design — set WEB_SEARCH_ENABLED / keys as
+  # needed. The hermetic E2E smoke test does not use this service at all.
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    depends_on:
+      qdrant:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      # Store hosts resolve to compose service names on the internal network.
+      QDRANT_URL: http://qdrant:6333
+      POSTGRES_DSN: postgresql+psycopg://postgres:postgres@postgres:5432/document_intelligence
+      # Secrets pass through from the host / infra/.env — never committed.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      COHERE_API_KEY: ${COHERE_API_KEY:-}
+      LOG_LEVEL: INFO
+      ENVIRONMENT: production
+    ports:
+      - "8000:8000"
+
+  # React UI served by nginx (Milestone 5.4). VITE_API_BASE is a BUILD arg
+  # because Vite inlines it at build time. It points at the HOST-published
+  # backend port (localhost:8000), because the browser runs on the host, not on
+  # the compose network — it cannot resolve the `backend` service name.
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE: ${VITE_API_BASE:-http://localhost:8000}
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "5173:80"
 
 volumes:
   qdrant_data:

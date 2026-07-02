@@ -26,14 +26,64 @@ cp ../.env.example ../.env
 
 ### Run
 
-```bash
-# Start infrastructure
-docker-compose -f infra/docker-compose.yml up -d
+**Full stack (backend + frontend + Qdrant + Postgres) via Docker Compose:**
 
-# Start backend
+```bash
+# Provide secrets to the backend container (never committed). Either export them
+# in your shell or put them in infra/.env — compose passes them through:
+#   ANTHROPIC_API_KEY, OPENAI_API_KEY, COHERE_API_KEY
+export ANTHROPIC_API_KEY=sk-...        # required: the app refuses to boot without it
+
+docker-compose -f infra/docker-compose.yml up --build
+#   backend  → http://localhost:8000        (OpenAPI at /docs, liveness at /health)
+#   frontend → http://localhost:5173        (React UI)
+#   qdrant   → http://localhost:6333
+#   postgres → localhost:5432
+```
+
+Compose starts the backend only after Qdrant and Postgres report healthy; the
+frontend starts only after the backend is healthy. The UI reaches the backend at
+the **host-published** port (`VITE_API_BASE=http://localhost:8000`), baked in at
+build time — override with
+`docker-compose ... build --build-arg VITE_API_BASE=<url>` for other hosts.
+
+> The E2E smoke test (`pytest -k e2e_smoke`) needs none of this — it is fully
+> hermetic (in-process TestClient, mocked agent). Compose/Dockerfiles are the
+> deliverable deployment config; `docker-compose up` is the manual, Docker-dependent
+> path.
+
+**Backend only (local dev, no containers):**
+
+```bash
 cd backend
 uv run uvicorn app.api.main:app --reload
 ```
+
+### Demo / seed path (ingest → summary → chat → citation)
+
+```bash
+# 1. Seed the bundled sample RHP: ingest → parse → chunk → index.
+#    Idempotent, and degrades gracefully when Qdrant / an embeddings key is
+#    absent (ingest+chunk still complete; it reports what was not indexed).
+cd backend
+uv run python scripts/seed.py                 # or: python scripts/seed.py --skip-index
+
+# 2. Exercise the journey against a running backend:
+curl -s localhost:8000/health
+# ingest (note the returned doc_id + doc_version)
+curl -s -F "file=@../eval/sample_docs/tiger.html;type=text/html" localhost:8000/documents
+# summary (once a summary stage has run for the doc)
+curl -s localhost:8000/documents/<doc_id>/summary
+# chat — returns an answer object with a citations array (or a first-class abstention)
+curl -s -X POST localhost:8000/chat \
+  -H 'content-type: application/json' \
+  -d '{"question":"What does the document report?","doc_version":"<doc_version>"}'
+# resolve any citation's chunk_id to its page/section/bbox provenance
+curl -s localhost:8000/sources/<chunk_id>
+```
+
+Or open the React UI at `http://localhost:5173` and click any citation to inspect
+its exact source.
 
 ### Test
 
