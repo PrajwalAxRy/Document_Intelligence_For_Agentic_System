@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
 from app.models.document import ParsedDocument
+from app.models.parse_qa import ParseQAReport
 from app.models.summaries import ExecutiveSummary, HierarchicalSummaryStore
 
 
@@ -29,6 +30,11 @@ class StoredDocument:
     ``summary_store`` / ``executive_summary`` are populated by later pipeline
     stages (Milestone 2.4 / 4.3); when absent, the summary endpoint reports that
     the document has not been summarized yet rather than fabricating one.
+
+    ``parse_qa_report`` is the mandatory Parse QA gate verdict (Milestone 1.4),
+    attached at ingest before indexing. ``needs_review`` mirrors the report's
+    disposition (gate failure and/or any flagged page) as a top-level flag so
+    downstream stages / the review queue can gate on it without re-deriving it.
     """
 
     doc_id: str
@@ -38,6 +44,8 @@ class StoredDocument:
     total_pages: int
     raw: bytes
     parsed: ParsedDocument
+    parse_qa_report: ParseQAReport | None = None
+    needs_review: bool = False
     summary_store: HierarchicalSummaryStore | None = None
     executive_summary: ExecutiveSummary | None = None
     metadata: dict[str, str] = field(default_factory=dict)

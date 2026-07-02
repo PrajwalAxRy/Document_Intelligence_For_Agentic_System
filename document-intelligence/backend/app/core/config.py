@@ -37,6 +37,18 @@ class Settings(BaseSettings):
     primary_parser: str = "mistral"
     fallback_parser: str = "docling"
 
+    # --- Parse QA gate (Milestone 1.4) ---
+    # MANDATORY post-parse validation before indexing. Blocks/pages whose parse
+    # confidence falls below this floor are flagged for human review (not, by
+    # itself, a gate failure). A conservative floor: only genuinely low-confidence
+    # content trips it, so clean parses (confidence 1.0) never spuriously flag.
+    parse_qa_confidence_floor: float = 0.5
+    # Enforcement policy for a HARD gate failure (arithmetic contradiction / zero
+    # coverage). Default conservative: True => a failing version is marked
+    # needs-review and its parse is NOT indexed silently. Flip off only to observe
+    # the gate without blocking (e.g. during a parser bake-off).
+    parse_qa_block_on_fail: bool = True
+
     # --- Embeddings ---
     embedding_provider: EmbeddingProvider = EmbeddingProvider.openai
     openai_embedding_model: str = "text-embedding-3-large"

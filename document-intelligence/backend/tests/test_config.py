@@ -52,6 +52,15 @@ def test_reranker_can_be_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.reranker_enabled is False
 
 
+def test_parse_qa_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    s = _settings(monkeypatch)
+    # Sane, conservative Parse QA gate defaults (Milestone 1.4).
+    assert 0.0 < s.parse_qa_confidence_floor < 1.0
+    assert s.parse_qa_block_on_fail is True
+    # HyDE invariant must remain intact alongside the new parse-QA config.
+    assert s.hyde_enabled is False
+
+
 def test_judge_panel_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     s = _settings(monkeypatch)
     # >=3-member panel, config-driven and swappable (M6.2).

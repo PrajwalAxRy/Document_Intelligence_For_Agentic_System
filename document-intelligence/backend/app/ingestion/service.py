@@ -16,7 +16,9 @@ import hashlib
 from typing import cast
 
 from app.core.cache_integration import cached_parse, invalidate_doc_version
+from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
+from app.ingestion.parse_qa import run_parse_qa
 from app.ingestion.parser import Parser, get_parser
 from app.ingestion.store import DocumentStore, StoredDocument
 from app.models.document import ParsedDocument
@@ -50,8 +52,16 @@ def ingest_document(
     store: DocumentStore,
     *,
     parser: Parser | None = None,
+    settings: Settings | None = None,
 ) -> tuple[str, StoredDocument]:
-    """Parse, version, and persist a document; idempotent on identical bytes.
+    """Parse, run the MANDATORY Parse QA gate, version, and persist a document.
+
+    Idempotent on identical bytes. The Parse QA gate (Milestone 1.4) runs after
+    parsing and BEFORE the parse is exposed to any downstream/indexing stage: the
+    :class:`~app.models.parse_qa.ParseQAReport` is attached to the stored document
+    and a hard gate failure (arithmetic contradiction / zero coverage) marks the
+    version ``needs_review`` under the ``parse_qa_block_on_fail`` policy rather
+    than silently indexing a mis-parse.
 
     Args:
         raw: The raw document bytes (HTML or text for the offline path).
@@ -60,13 +70,17 @@ def ingest_document(
         store: The :class:`DocumentStore` to persist into (injected).
         parser: Optional explicit parser; defaults to :func:`get_parser`
             (HTML/text auto-detect). Live-OCR parsers pass through here later.
+        settings: Optional settings (parse-QA thresholds / policy); defaults to
+            :func:`get_settings`.
 
     Returns:
         ``(doc_version, stored)`` — the content-addressed version and the stored
-        record (raw + parsed document + page count).
+        record (raw + parsed document + page count + Parse QA report).
     """
     if not raw:
         raise ValueError("cannot ingest empty document bytes")
+
+    cfg = settings or get_settings()
 
     doc_version = _content_version(raw)
     doc_id = _doc_id_for(filename)
@@ -98,6 +112,15 @@ def ingest_document(
         ),
     )
 
+    # MANDATORY Parse QA gate — runs after parsing and BEFORE anything is indexed.
+    # A wrong number from a mis-parsed cell is worse than "I don't know".
+    qa_report = run_parse_qa(parsed, confidence_floor=cfg.parse_qa_confidence_floor)
+    # A version is marked needs-review when the gate hard-fails under the block-on-
+    # fail policy, OR whenever any page carries a review flag (warnings). The flag
+    # is conservative: it never silently indexes a hard-failed parse.
+    hard_block = (not qa_report.passed) and cfg.parse_qa_block_on_fail
+    needs_review = hard_block or qa_report.needs_review
+
     stored = StoredDocument(
         doc_id=doc_id,
         doc_version=doc_version,
@@ -106,15 +129,31 @@ def ingest_document(
         total_pages=parsed.total_pages,
         raw=raw,
         parsed=parsed,
-        metadata={"content_sha256": hashlib.sha256(raw).hexdigest()},
+        parse_qa_report=qa_report,
+        needs_review=needs_review,
+        metadata={
+            "content_sha256": hashlib.sha256(raw).hexdigest(),
+            "parse_qa_passed": str(qa_report.passed),
+            "parse_qa_needs_review": str(needs_review),
+        },
     )
     store.put(stored)
+    if not qa_report.passed:
+        log.warning(
+            "ingest_parse_qa_failed",
+            doc_id=doc_id,
+            doc_version=doc_version,
+            errors=len(qa_report.error_issues),
+            blocked=hard_block,
+        )
     log.info(
         "ingest_done",
         doc_id=doc_id,
         doc_version=doc_version,
         parser=chosen.name,
         total_pages=parsed.total_pages,
+        parse_qa_passed=qa_report.passed,
+        needs_review=needs_review,
         filename=filename,
     )
     return doc_version, stored

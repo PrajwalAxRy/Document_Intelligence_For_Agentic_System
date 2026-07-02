@@ -4,6 +4,24 @@ Things you need to do before the next phase can start. Check off each item when 
 
 ---
 
+## Phase 1 status note (Parsing & Ingestion)
+
+- **Parse QA gate (Milestone 1.4) — DONE and live.** The mandatory gate now runs
+  automatically on every ingest (after parsing, before indexing): table arithmetic
+  reconciliation, coverage checks, and confidence-floor enforcement. A
+  `ParseQAReport` and a `needs_review` flag are attached to each stored document;
+  a hard failure (arithmetic contradiction / zero coverage) marks the version
+  needs-review instead of silently indexing it (default `parse_qa_block_on_fail=True`).
+  It validates the current **offline HTML/text parse**.
+- **Still deferred (blocked on API keys):** the live-OCR parsers
+  (Mistral primary / Docling fallback, M1.2) and the parser bake-off + selection
+  (M1.3). Until those land, `Settings.primary_parser="mistral"` is not runnable
+  offline — the offline path auto-detects HTML/text, and explicitly selecting an
+  unimplemented live parser raises a clear error rather than silently mis-parsing.
+  The gate's primary-vs-fallback parser-diff cross-check is deferred with them.
+
+---
+
 ## Before Phase 1 (Parsing & Ingestion)
 
 - [ ] **Review and sign off the golden set**

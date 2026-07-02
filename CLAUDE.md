@@ -75,6 +75,8 @@ document-intelligence/
 
 **Parse QA gate is mandatory.** Table extraction is not solved even for frontier models. Every parse runs through arithmetic reconciliation, coverage checks, and confidence-floor enforcement before anything is indexed.
 
+> **Status (Milestone 1.4 — IMPLEMENTED):** The gate now EXISTS and runs automatically on ingest. `backend/app/ingestion/parse_qa.py::run_parse_qa` performs table arithmetic reconciliation (totals/subtotals cross-footed and %-columns ≈ 100%, all via the Decimal numeric layer — no free-hand arithmetic), coverage checks (page count > 0, empty/garbled pages, monotonic reading order), and confidence-floor enforcement. `ingest_document` runs it after parsing and BEFORE indexing, attaches a persist-ready `ParseQAReport` plus a `needs_review` flag to the stored document, and (under the conservative default `parse_qa_block_on_fail=True`) marks a hard-failing version needs-review rather than silently indexing it. It validates the **offline HTML/text parse**. Still DEFERRED (blocked on API keys): the live-OCR parsers (Mistral/Docling, M1.2), the parser bake-off + selection (M1.3), and therefore the gate's primary-vs-fallback parser-diff cross-check.
+
 **Numeric fidelity layer is mandatory.** All arithmetic goes through `calculate()` / table-QA against structured cells — never free-hand LLM generation. Unit/period/scale guards (₹ lakh vs crore vs mn, fiscal periods) enforce consistency.
 
 **Evaluation harness is Phase 0, not an afterthought.** The golden set (labeled Q&A with source spans) must exist before any parser, embedding model, or retrieval configuration is chosen. Every later quality decision depends on it.

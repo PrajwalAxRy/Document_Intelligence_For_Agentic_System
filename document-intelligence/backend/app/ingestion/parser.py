@@ -420,17 +420,89 @@ def _is_html(filename: str, raw: bytes) -> bool:
     return head.startswith((b"<!doctype html", b"<html")) or b"<body" in head or b"<table" in head
 
 
-def get_parser(filename: str, raw: bytes) -> Parser:
+# ── Config-driven parser resolution ─────────────────────────────────────────────
+
+# Parsers that actually ship today, registered under real keys so parser
+# selection can honor ``Settings.primary_parser`` / ``Settings.fallback_parser``.
+_OFFLINE_PARSERS: dict[str, type[Parser]] = {
+    "html": HTMLParser,
+    "text": TextParser,
+}
+
+# Live-OCR parsers named in config but NOT yet implemented (blocked on API keys
+# and the Milestone 1.2/1.3 bake-off). Selecting one must fail loudly rather than
+# silently fall back to a different parser and mis-attribute provenance.
+_UNIMPLEMENTED_PARSERS: frozenset[str] = frozenset({"mistral", "docling"})
+
+
+class ParserNotImplementedError(NotImplementedError):
+    """Raised when config selects a parser whose adapter does not exist yet."""
+
+
+def resolve_parser_by_name(name: str) -> Parser:
+    """Instantiate a parser by its config key (``html`` / ``text``).
+
+    Raises :class:`ParserNotImplementedError` for a known-but-unimplemented live
+    parser (``mistral`` / ``docling``) — a clear error, never a silent wrong
+    parser — and ``ValueError`` for an entirely unknown key.
+    """
+    key = name.strip().lower()
+    parser_cls = _OFFLINE_PARSERS.get(key)
+    if parser_cls is not None:
+        return parser_cls()
+    if key in _UNIMPLEMENTED_PARSERS:
+        raise ParserNotImplementedError(
+            f"Parser {name!r} is selected in config but its adapter is not implemented "
+            "yet (live-OCR bake-off is blocked on API keys; Milestones 1.2/1.3). "
+            f"Use an offline parser {sorted(_OFFLINE_PARSERS)} or leave selection to "
+            "content-based auto-detection."
+        )
+    raise ValueError(
+        f"Unknown parser {name!r}. Known parsers: "
+        f"{sorted(_OFFLINE_PARSERS) + sorted(_UNIMPLEMENTED_PARSERS)}."
+    )
+
+
+def get_parser(filename: str, raw: bytes, *, settings: object | None = None) -> Parser:
     """Resolve the parser for an input.
 
-    Chooses the HTML parser for HTML-looking inputs, else the text parser. This is
-    the seam where the config-selected live-OCR parser (``Settings.primary_parser``
-    = ``mistral`` / ``docling``) will be resolved once its adapter is implemented
-    and API keys are available; for now only the offline parsers ship.
+    Resolution order:
+
+    1. If ``settings`` is provided and its ``primary_parser`` names a *shipping*
+       offline parser (``html`` / ``text``), honor that explicit config choice.
+    2. If ``settings.primary_parser`` names an unimplemented live parser
+       (``mistral`` / ``docling``), raise :class:`ParserNotImplementedError` — a
+       clear error, not a silent wrong parser.
+    3. Otherwise (no settings, or settings that leave selection open) fall back to
+       content-based auto-detection: HTML parser for HTML-looking inputs, else the
+       text parser. This is the default offline ingest path.
+
+    The ``settings`` seam is where the live-OCR adapters slot in once implemented,
+    without touching callers.
     """
+    if settings is not None:
+        primary = getattr(settings, "primary_parser", None)
+        if isinstance(primary, str) and primary.strip():
+            key = primary.strip().lower()
+            if key in _OFFLINE_PARSERS:
+                return resolve_parser_by_name(key)
+            if key in _UNIMPLEMENTED_PARSERS:
+                # Explicit live-parser selection: fail loudly rather than silently
+                # auto-detecting a different parser.
+                return resolve_parser_by_name(key)
+            # Unknown key: surface a clear error too.
+            return resolve_parser_by_name(key)
+
     if _is_html(filename, raw):
         return HTMLParser()
     return TextParser()
 
 
-__all__ = ["Parser", "HTMLParser", "TextParser", "get_parser"]
+__all__ = [
+    "Parser",
+    "HTMLParser",
+    "TextParser",
+    "get_parser",
+    "resolve_parser_by_name",
+    "ParserNotImplementedError",
+]
