@@ -9,10 +9,11 @@ the whole surface with fakes — no DB, no Qdrant, no LLM, no API keys.
 
 from __future__ import annotations
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 
 from app.api.errors import register_exception_handlers
 from app.api.routers import chat, documents, sessions, sources
+from app.core.metrics import PROMETHEUS_CONTENT_TYPE, get_metrics
 
 _DESCRIPTION = """\
 Analyst-facing API for the RHP Document Intelligence System.
@@ -43,6 +44,19 @@ def create_app() -> FastAPI:
     async def health() -> dict[str, str]:
         """Liveness probe."""
         return {"status": "ok"}
+
+    @app.get("/metrics", tags=["observability"], include_in_schema=False)
+    async def metrics() -> Response:
+        """Prometheus scrape endpoint: request/quality metrics in text format.
+
+        Exposes the key quality rates (citation-coverage, abstention,
+        flagged-numeric) plus request/error counts and latency. Plain text so a
+        Prometheus server scrapes it directly; no client library required.
+        """
+        return Response(
+            content=get_metrics().render_prometheus(),
+            media_type=PROMETHEUS_CONTENT_TYPE,
+        )
 
     app.include_router(documents.router)
     app.include_router(chat.router)

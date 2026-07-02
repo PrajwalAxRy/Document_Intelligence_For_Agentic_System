@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends
 
 from app.api.dependencies import AgentRunner, get_agent_runner, get_document_store
 from app.api.errors import APIError
+from app.core.tracing import request_trace, trace_from_agent_answer
 from app.ingestion.store import DocumentStore
 from app.models.agent import AgentAnswer
 from app.models.api import ChatCitation, ChatRequest, ChatResponse
@@ -30,17 +31,25 @@ async def chat(
     store: Annotated[DocumentStore, Depends(get_document_store)],
     runner: Annotated[AgentRunner, Depends(get_agent_runner)],
 ) -> ChatResponse:
-    """Answer a question about a document version with grounded, cited output."""
-    stored = store.get_by_version(request.doc_version)
-    if stored is None:
-        raise APIError(
-            404,
-            "version_not_found",
-            f"No ingested document version {request.doc_version!r}.",
-        )
+    """Answer a question about a document version with grounded, cited output.
 
-    answer = runner(request.question, stored)
-    return _to_chat_response(request.question, answer)
+    Wrapped in a :func:`request_trace` so each request emits one structured trace
+    log line (retrieval/tool provenance, citation coverage, abstention,
+    flagged-numeric, latency) and folds its quality signals into the metrics
+    registry that backs ``/metrics``.
+    """
+    with request_trace("chat") as trace:
+        stored = store.get_by_version(request.doc_version)
+        if stored is None:
+            raise APIError(
+                404,
+                "version_not_found",
+                f"No ingested document version {request.doc_version!r}.",
+            )
+
+        answer = runner(request.question, stored)
+        trace_from_agent_answer(trace, answer)
+        return _to_chat_response(request.question, answer)
 
 
 def _to_chat_response(question: str, answer: AgentAnswer) -> ChatResponse:

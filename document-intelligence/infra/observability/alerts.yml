@@ -1,0 +1,64 @@
+# Prometheus alerting rules for the RHP Document Intelligence backend
+# (Milestone 7.1).
+#
+# LowCitationCoverage is the DoD alert: every grounded claim must be cited, so the
+# citation-coverage rate should sit near 1.0. A sustained drop below the threshold
+# means the system is emitting uncited claims (an auditability regression) and
+# must page. The threshold (0.95) is kept in sync with
+# app.core.alerting.CITATION_COVERAGE_ALERT_THRESHOLD, which the observability test
+# asserts against.
+
+groups:
+  - name: rhp_quality
+    rules:
+      - alert: LowCitationCoverage
+        # Fires when the mean citation-coverage rate drops below the floor.
+        expr: rhp_citation_coverage_rate < 0.95
+        for: 5m
+        labels:
+          severity: critical
+          service: rhp-document-intelligence
+        annotations:
+          summary: "Citation coverage below floor"
+          description: >-
+            Mean citation-coverage rate is {{ $value | humanizePercentage }},
+            below the 95% floor. The system may be emitting uncited claims —
+            investigate the grounding layer immediately.
+
+      - alert: HighAbstentionRate
+        # High abstention is not necessarily wrong (abstention is a valid output),
+        # but a sustained spike signals a retrieval/parse regression worth review.
+        expr: rhp_abstention_rate > 0.5
+        for: 15m
+        labels:
+          severity: warning
+          service: rhp-document-intelligence
+        annotations:
+          summary: "Abstention rate elevated"
+          description: >-
+            Abstention rate is {{ $value | humanizePercentage }} over the window.
+            Check retrieval quality and parse coverage.
+
+      - alert: HighFlaggedNumericRate
+        expr: rhp_flagged_numeric_rate > 0.25
+        for: 15m
+        labels:
+          severity: warning
+          service: rhp-document-intelligence
+        annotations:
+          summary: "Flagged-numeric rate elevated"
+          description: >-
+            {{ $value | humanizePercentage }} of requests hit a numeric guard.
+            Review unit/scale handling and table extraction quality.
+
+      - alert: BackendErrorsElevated
+        expr: >-
+          increase(rhp_request_errors_total[10m])
+            / clamp_min(increase(rhp_requests_total[10m]), 1) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+          service: rhp-document-intelligence
+        annotations:
+          summary: "Backend error rate elevated"
+          description: "More than 5% of requests errored over the last 10 minutes."

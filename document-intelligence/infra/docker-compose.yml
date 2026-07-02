@@ -77,6 +77,33 @@ services:
     ports:
       - "5173:80"
 
+  # ── Observability stack (Milestone 7.1) ──────────────────────────────────────
+  # Behind the `observability` profile so the default `docker-compose up` stays
+  # lean. Bring it up with: `docker-compose --profile observability up`.
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    profiles: ["observability"]
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    profiles: ["observability"]
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+    volumes:
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+
 volumes:
   qdrant_data:
   pg_data:
+  prometheus_data:
+  grafana_data:
