@@ -16,6 +16,8 @@ from fastapi import APIRouter, Depends
 
 from app.api.dependencies import AgentRunner, get_agent_runner, get_document_store
 from app.api.errors import APIError
+from app.api.security import CurrentPrincipal, authorize_document, get_audit_store
+from app.core.audit import AuditAction, AuditStore
 from app.core.tracing import request_trace, trace_from_agent_answer
 from app.ingestion.store import DocumentStore
 from app.models.agent import AgentAnswer
@@ -28,10 +30,17 @@ router = APIRouter(tags=["chat"])
 @router.post("/chat", response_model=ChatResponse)
 async def chat(
     request: ChatRequest,
+    principal: CurrentPrincipal,
     store: Annotated[DocumentStore, Depends(get_document_store)],
     runner: Annotated[AgentRunner, Depends(get_agent_runner)],
+    audit: Annotated[AuditStore, Depends(get_audit_store)],
 ) -> ChatResponse:
     """Answer a question about a document version with grounded, cited output.
+
+    Enforces per-document scope: the request's ``doc_version`` is resolved to its
+    logical ``doc_id`` and checked against the principal's scope (deny-by-default,
+    audited) before the agent runs — so a caller cannot query a document outside
+    their grant, and cannot probe existence of an out-of-scope version.
 
     Wrapped in a :func:`request_trace` so each request emits one structured trace
     log line (retrieval/tool provenance, citation coverage, abstention,
@@ -46,6 +55,15 @@ async def chat(
                 "version_not_found",
                 f"No ingested document version {request.doc_version!r}.",
             )
+
+        authorize_document(
+            principal,
+            stored.doc_id,
+            audit=audit,
+            endpoint="/chat",
+            action=AuditAction.chat,
+            doc_version=stored.doc_version,
+        )
 
         answer = runner(request.question, stored)
         trace_from_agent_answer(trace, answer)

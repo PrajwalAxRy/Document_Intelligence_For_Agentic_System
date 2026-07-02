@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 
 import pytest
+from fastapi import FastAPI
 
 # Set defaults at import time (conftest is imported before test modules). We use
 # setdefault so a developer's real keys, if present, are left untouched.
@@ -36,6 +37,34 @@ try:  # pragma: no cover - defensive, import must succeed
     get_settings.cache_clear()
 except Exception:  # pragma: no cover
     pass
+
+
+def override_auth_admin(app: FastAPI) -> None:
+    """Authenticate every request on ``app`` as an in-scope admin (Milestone 7.3).
+
+    Auth is ON by default (secure), so the M5.x / M7.1 API tests — which predate
+    auth and drive the endpoints without a credential — would otherwise all 401.
+    Rather than disabling auth globally (which would defeat the point and hide
+    regressions), each such test authenticates via this dependency override: it
+    swaps the principal resolver for one returning a wildcard-scope admin, and
+    uses a fresh in-memory audit store so audit assertions stay isolated per test.
+    Real authn/authz enforcement is exercised directly in ``test_security.py``.
+    """
+    from app.api.security import (
+        SCOPE_ALL,
+        Principal,
+        get_audit_store,
+        get_current_principal,
+    )
+    from app.core.audit import InMemoryAuditStore
+
+    admin = Principal(
+        principal_id="test-admin",
+        roles=frozenset({"admin"}),
+        allowed_doc_ids=frozenset({SCOPE_ALL}),
+    )
+    app.dependency_overrides[get_current_principal] = lambda: admin
+    app.dependency_overrides[get_audit_store] = lambda: InMemoryAuditStore()
 
 
 @pytest.fixture(autouse=True)

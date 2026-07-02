@@ -33,8 +33,10 @@ from app.api.dependencies import (
     get_session_agent_runner,
 )
 from app.api.errors import APIError
+from app.api.security import CurrentPrincipal, authorize_document, get_audit_store
 from app.conversation.store import ConversationStore
 from app.conversation.streaming import sse_events
+from app.core.audit import AuditAction, AuditStore
 from app.ingestion.store import DocumentStore, StoredDocument
 from app.models.agent import AgentAnswer
 from app.models.api import (
@@ -55,16 +57,32 @@ router = APIRouter(tags=["sessions"])
 @router.post("/sessions", response_model=SessionResponse)
 async def create_session(
     request: CreateSessionRequest,
+    principal: CurrentPrincipal,
     store: Annotated[DocumentStore, Depends(get_document_store)],
     conversations: Annotated[ConversationStore, Depends(get_conversation_store)],
+    audit: Annotated[AuditStore, Depends(get_audit_store)],
 ) -> SessionResponse:
-    """Open a chat session bound to an ingested document version."""
-    if store.get_by_version(request.doc_version) is None:
+    """Open a chat session bound to an ingested document version.
+
+    Per-document scope is enforced at creation: a principal cannot open a session
+    over a document outside their grant (deny-by-default, audited), so every
+    downstream turn is already scoped by construction.
+    """
+    stored = store.get_by_version(request.doc_version)
+    if stored is None:
         raise APIError(
             404,
             "version_not_found",
             f"No ingested document version {request.doc_version!r}.",
         )
+    authorize_document(
+        principal,
+        stored.doc_id,
+        audit=audit,
+        endpoint="/sessions",
+        action=AuditAction.session_create,
+        doc_version=stored.doc_version,
+    )
     conversation = conversations.create(request.doc_version)
     return _session_response(conversation)
 
@@ -72,20 +90,36 @@ async def create_session(
 @router.get("/sessions/{conversation_id}", response_model=SessionResponse)
 async def get_session(
     conversation_id: str,
+    principal: CurrentPrincipal,
+    store: Annotated[DocumentStore, Depends(get_document_store)],
     conversations: Annotated[ConversationStore, Depends(get_conversation_store)],
+    audit: Annotated[AuditStore, Depends(get_audit_store)],
 ) -> SessionResponse:
     """Return a session's metadata (scope + turn count)."""
     conversation = _require_session(conversations, conversation_id)
+    _authorize_session(
+        principal, store, conversation, audit=audit, endpoint=f"/sessions/{conversation_id}"
+    )
     return _session_response(conversation)
 
 
 @router.get("/sessions/{conversation_id}/history", response_model=SessionHistoryResponse)
 async def get_history(
     conversation_id: str,
+    principal: CurrentPrincipal,
+    store: Annotated[DocumentStore, Depends(get_document_store)],
     conversations: Annotated[ConversationStore, Depends(get_conversation_store)],
+    audit: Annotated[AuditStore, Depends(get_audit_store)],
 ) -> SessionHistoryResponse:
     """Return the ordered turn log for a session."""
     conversation = _require_session(conversations, conversation_id)
+    _authorize_session(
+        principal,
+        store,
+        conversation,
+        audit=audit,
+        endpoint=f"/sessions/{conversation_id}/history",
+    )
     return SessionHistoryResponse(
         conversation_id=conversation.conversation_id,
         doc_version=conversation.doc_version,
@@ -97,12 +131,21 @@ async def get_history(
 async def session_chat(
     conversation_id: str,
     request: SessionChatRequest,
+    principal: CurrentPrincipal,
     store: Annotated[DocumentStore, Depends(get_document_store)],
     conversations: Annotated[ConversationStore, Depends(get_conversation_store)],
     runner: Annotated[SessionAgentRunner, Depends(get_session_agent_runner)],
+    audit: Annotated[AuditStore, Depends(get_audit_store)],
 ) -> ChatResponse:
     """Answer a follow-up within a session, retaining and persisting context."""
-    conversation, stored = _resolve_turn(conversations, store, conversation_id)
+    conversation, stored = _resolve_turn(
+        conversations,
+        store,
+        conversation_id,
+        principal=principal,
+        audit=audit,
+        endpoint=f"/sessions/{conversation_id}/chat",
+    )
     answer = _run_turn(conversations, conversation, stored, request.question, runner)
     return _to_chat_response(request.question, answer)
 
@@ -111,9 +154,11 @@ async def session_chat(
 async def session_chat_stream(
     conversation_id: str,
     request: SessionChatRequest,
+    principal: CurrentPrincipal,
     store: Annotated[DocumentStore, Depends(get_document_store)],
     conversations: Annotated[ConversationStore, Depends(get_conversation_store)],
     runner: Annotated[SessionAgentRunner, Depends(get_session_agent_runner)],
+    audit: Annotated[AuditStore, Depends(get_audit_store)],
 ) -> StreamingResponse:
     """Answer a follow-up as a streamed SSE response, then persist the turn.
 
@@ -123,7 +168,14 @@ async def session_chat_stream(
     the response body is returned, so a consumer that reads history immediately
     after the stream sees the completed turn.
     """
-    conversation, stored = _resolve_turn(conversations, store, conversation_id)
+    conversation, stored = _resolve_turn(
+        conversations,
+        store,
+        conversation_id,
+        principal=principal,
+        audit=audit,
+        endpoint=f"/sessions/{conversation_id}/chat/stream",
+    )
     # Compute + persist the turn up front so the answer is deterministic and
     # history is consistent; then stream the already-grounded answer.
     answer = _run_turn(conversations, conversation, stored, request.question, runner)
@@ -141,8 +193,17 @@ def _resolve_turn(
     conversations: ConversationStore,
     store: DocumentStore,
     conversation_id: str,
+    *,
+    principal: CurrentPrincipal,
+    audit: AuditStore,
+    endpoint: str,
 ) -> tuple[Conversation, StoredDocument]:
-    """Load the session and its scoped document version, or raise a structured error."""
+    """Load the session and its scoped document version, or raise a structured error.
+
+    Enforces per-document scope on every turn: even though session creation
+    already checked scope, re-checking here means a later revocation (or a session
+    id shared out-of-band) cannot be used to reach an out-of-scope document.
+    """
     conversation = _require_session(conversations, conversation_id)
     stored = store.get_by_version(conversation.doc_version)
     if stored is None:
@@ -153,7 +214,42 @@ def _resolve_turn(
             f"Session {conversation_id!r} is bound to version "
             f"{conversation.doc_version!r}, which is no longer available.",
         )
+    authorize_document(
+        principal,
+        stored.doc_id,
+        audit=audit,
+        endpoint=endpoint,
+        action=AuditAction.session_chat,
+        doc_version=stored.doc_version,
+    )
     return conversation, stored
+
+
+def _authorize_session(
+    principal: CurrentPrincipal,
+    store: DocumentStore,
+    conversation: Conversation,
+    *,
+    audit: AuditStore,
+    endpoint: str,
+) -> None:
+    """Enforce per-document scope for a session read (metadata / history).
+
+    A session is bound to a ``doc_version``; reading it exposes doc-scoped turns,
+    so it is gated by the same per-document scope as a turn. If the bound version
+    is no longer resolvable, treat it as out of scope (deny-by-default) rather
+    than leaking that the session ever existed.
+    """
+    stored = store.get_by_version(conversation.doc_version)
+    doc_id = stored.doc_id if stored is not None else conversation.doc_version
+    authorize_document(
+        principal,
+        doc_id,
+        audit=audit,
+        endpoint=endpoint,
+        action=AuditAction.session_chat,
+        doc_version=conversation.doc_version,
+    )
 
 
 def _run_turn(

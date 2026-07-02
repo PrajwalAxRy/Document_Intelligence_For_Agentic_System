@@ -44,6 +44,8 @@ from app.models.grounding import (
 from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
 
+from tests.conftest import override_auth_admin
+
 _SAMPLE_HTML = Path(__file__).resolve().parents[2] / "eval" / "sample_docs" / "tiger.html"
 
 # ── Fixtures / builders ─────────────────────────────────────────────────────────
@@ -141,6 +143,7 @@ def stored_sample() -> tuple[InMemoryDocumentStore, StoredDocument]:
 
 def _client(store: InMemoryDocumentStore, answer: AgentAnswer) -> TestClient:
     app = create_app()
+    override_auth_admin(app)
     app.dependency_overrides[get_document_store] = lambda: store
     app.dependency_overrides[get_agent_runner] = lambda: (lambda q, s: answer)
     return TestClient(app)

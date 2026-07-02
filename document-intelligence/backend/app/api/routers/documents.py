@@ -24,6 +24,8 @@ from app.api.dependencies import (
     get_summary_builder,
 )
 from app.api.errors import APIError
+from app.api.security import CurrentPrincipal, authorize_document, get_audit_store
+from app.core.audit import AuditAction, AuditStore
 from app.ingestion.service import _content_version, ingest_document
 from app.ingestion.store import DocumentStore
 from app.models.api import (
@@ -41,6 +43,7 @@ router = APIRouter(tags=["documents"])
 @router.post("/documents", response_model=IngestResponse)
 async def ingest(
     request: Request,
+    principal: CurrentPrincipal,
     store: Annotated[DocumentStore, Depends(get_document_store)],
 ) -> IngestResponse:
     """Ingest a document by multipart file upload or a JSON path reference.
@@ -101,11 +104,29 @@ async def _read_input(request: Request) -> tuple[bytes, str]:
 @router.get("/documents/{doc_id}/summary", response_model=SummaryResponse)
 async def get_summary(
     doc_id: str,
+    principal: CurrentPrincipal,
     store: Annotated[DocumentStore, Depends(get_document_store)],
     builder: Annotated[SummaryBuilder, Depends(get_summary_builder)],
+    audit: Annotated[AuditStore, Depends(get_audit_store)],
 ) -> SummaryResponse:
-    """Return the executive summary for a document's latest version."""
+    """Return the executive summary for a document's latest version.
+
+    Enforces per-document scope: a principal without ``doc_id`` in scope is
+    refused with 403 (audited) before any summary is built or leaked.
+    """
+    # Resolve first so the audit record carries the concrete doc_version, but
+    # authorize BEFORE revealing existence: an out-of-scope caller gets 403
+    # whether or not the document exists (deny-by-default, no existence leak).
     stored = store.get_latest(doc_id)
+    authorize_document(
+        principal,
+        doc_id,
+        audit=audit,
+        endpoint=f"/documents/{doc_id}/summary",
+        action=AuditAction.view_summary,
+        doc_version=stored.doc_version if stored is not None else None,
+    )
+
     if stored is None:
         raise APIError(404, "document_not_found", f"No document with id {doc_id!r}.")
 

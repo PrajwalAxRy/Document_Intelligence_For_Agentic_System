@@ -9,10 +9,19 @@ the whole surface with fakes — no DB, no Qdrant, no LLM, no API keys.
 
 from __future__ import annotations
 
-from fastapi import FastAPI, Response
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, Request, Response
 
 from app.api.errors import register_exception_handlers
 from app.api.routers import chat, documents, sessions, sources
+from app.api.security import (
+    Principal,
+    get_audit_store,
+    get_current_principal,
+    get_principal_provider,
+)
+from app.core.config import Settings, get_settings
 from app.core.metrics import PROMETHEUS_CONTENT_TYPE, get_metrics
 
 _DESCRIPTION = """\
@@ -28,6 +37,27 @@ Analyst-facing API for the RHP Document Intelligence System.
 Every claim and tool result carries resolvable provenance; web-sourced facts are a
 distinct, separately-cited source class.
 """
+
+
+def _metrics_principal(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> Principal | None:
+    """Conditionally authenticate the ``/metrics`` scrape.
+
+    When ``metrics_require_auth`` is off (the default), the endpoint is public and
+    this returns ``None``. When on, it delegates to the normal principal
+    dependency, so a missing/invalid credential is rejected with 401 exactly like
+    every other protected route.
+    """
+    if not settings.metrics_require_auth:
+        return None
+    return get_current_principal(
+        request,
+        provider=get_principal_provider(),
+        audit=get_audit_store(),
+        settings=settings,
+    )
 
 
 def create_app() -> FastAPI:
@@ -46,12 +76,20 @@ def create_app() -> FastAPI:
         return {"status": "ok"}
 
     @app.get("/metrics", tags=["observability"], include_in_schema=False)
-    async def metrics() -> Response:
+    async def metrics(
+        _principal: Annotated[Principal | None, Depends(_metrics_principal)],
+    ) -> Response:
         """Prometheus scrape endpoint: request/quality metrics in text format.
 
         Exposes the key quality rates (citation-coverage, abstention,
         flagged-numeric) plus request/error counts and latency. Plain text so a
         Prometheus server scrapes it directly; no client library required.
+
+        Metrics carry only aggregate rates/counts — never document content or PII
+        (see :mod:`app.core.tracing`). By default the endpoint is open for an
+        in-cluster Prometheus and firewalled at the network layer; set
+        ``metrics_require_auth=True`` to require a bearer token instead (enforced
+        by :func:`_metrics_principal`).
         """
         return Response(
             content=get_metrics().render_prometheus(),

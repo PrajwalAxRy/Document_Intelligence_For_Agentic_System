@@ -51,6 +51,8 @@ from app.models.summaries import (
 )
 from fastapi.testclient import TestClient
 
+from tests.conftest import override_auth_admin
+
 _SAMPLE_HTML = Path(__file__).resolve().parents[2] / "eval" / "sample_docs" / "tiger.html"
 
 
@@ -129,6 +131,7 @@ def _exec_summary(doc_version: str) -> ExecutiveSummary:
 def test_e2e_smoke_full_journey(store: InMemoryDocumentStore) -> None:
     """Ingest → summary → chat → resolve citation, all in-process and hermetic."""
     app = create_app()
+    override_auth_admin(app)
     app.dependency_overrides[get_document_store] = lambda: store
 
     client = TestClient(app)
@@ -193,6 +196,7 @@ def test_e2e_smoke_full_journey(store: InMemoryDocumentStore) -> None:
 def test_e2e_smoke_abstention_is_representable(store: InMemoryDocumentStore) -> None:
     """The full journey also supports a first-class 'I don't know' chat answer."""
     app = create_app()
+    override_auth_admin(app)
     app.dependency_overrides[get_document_store] = lambda: store
     client = TestClient(app)
 

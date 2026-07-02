@@ -108,6 +108,24 @@ class Settings(BaseSettings):
     # Directory for the disk backend. Ignored when cache_backend="memory".
     cache_dir: str = ".cache/rhp"
 
+    # --- Security / access control (Milestone 7.3) ---
+    # RHPs are CONFIDENTIAL pre-listing documents; access control + audit are the
+    # point, so auth is ON by default and cannot be disabled implicitly. AuthN is
+    # bearer-token based (opaque tokens hashed at rest); AuthZ scopes each
+    # principal to a set of document ids (deny-by-default).
+    auth_enabled: bool = True
+    # Local-only escape hatch: when BOTH auth is enabled AND this is set, requests
+    # with no credential resolve to a dev "admin" principal. It exists purely so a
+    # developer can poke the API by hand without minting a token; it must never be
+    # set in a shared/prod environment. Defaults to secure (off), and is refused
+    # unless environment=="development" (see the validator below).
+    auth_dev_bypass: bool = False
+    # Whether ``/metrics`` requires authentication. Metrics carry only aggregate
+    # rates/counts (never document content or PII — see app.core.tracing), so the
+    # default is to leave the scrape endpoint open for an in-cluster Prometheus and
+    # instead firewall it at the network layer. Flip on to require a bearer token.
+    metrics_require_auth: bool = False
+
     # --- Feature flags ---
     hyde_enabled: bool = False  # off by default — fabricates numbers on financial docs
 
@@ -126,6 +144,12 @@ class Settings(BaseSettings):
         if provider == LLMProvider.openai and not self.openai_api_key:
             raise ValueError(
                 "OPENAI_API_KEY is required when llm_provider=openai. " "Set it in your .env file."
+            )
+        if self.auth_dev_bypass and self.environment != "development":
+            raise ValueError(
+                "auth_dev_bypass is a local-only escape hatch and refuses to run "
+                f"outside a development environment (environment={self.environment!r}). "
+                "Unset AUTH_DEV_BYPASS or mint a real token."
             )
         return self
 

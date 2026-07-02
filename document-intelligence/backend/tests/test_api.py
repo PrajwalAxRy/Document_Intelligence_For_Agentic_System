@@ -44,6 +44,8 @@ from app.models.summaries import (
 )
 from fastapi.testclient import TestClient
 
+from tests.conftest import override_auth_admin
+
 # ── Fixtures ──────────────────────────────────────────────────────────────────
 
 _SAMPLE_HTML = Path(__file__).resolve().parents[2] / "eval" / "sample_docs" / "tiger.html"
@@ -119,6 +121,7 @@ def _client(
     citation: Citation | None = None,
 ) -> TestClient:
     app = create_app()
+    override_auth_admin(app)
     app.dependency_overrides[get_document_store] = lambda: store
     if agent is not None:
         app.dependency_overrides[get_agent_runner] = lambda: (lambda q, s: agent)

@@ -258,9 +258,15 @@ def _default_citation_resolver(ref: str, store: DocumentStore) -> Citation | Non
 def _iter_stored(store: DocumentStore) -> list[StoredDocument]:
     """Best-effort enumeration of stored documents for chunk resolution.
 
-    Uses the in-memory store's internal map when available; a real store would
-    instead resolve a chunk by id directly and never enumerate.
+    A scope-restricting wrapper (:class:`~app.api.security.ScopedDocumentStore`)
+    exposes ``iter_scoped()`` and MUST be honoured so an out-of-scope document is
+    never scanned during ref resolution. Otherwise uses the in-memory store's
+    internal map; a real store would resolve a chunk by id directly and never
+    enumerate.
     """
+    iter_scoped = getattr(store, "iter_scoped", None)
+    if callable(iter_scoped):
+        return list(iter_scoped())
     if isinstance(store, InMemoryDocumentStore):
         return list(store._by_version.values())  # noqa: SLF001 - resolver <-> store coupling
     return []
