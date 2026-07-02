@@ -38,6 +38,7 @@ from pydantic import BaseModel, Field
 
 from app.core.logging import get_logger
 from app.core.metrics import get_metrics
+from app.core.versioning import VersionManifest
 
 if TYPE_CHECKING:
     from app.models.agent import AgentAnswer
@@ -98,6 +99,11 @@ class RequestTrace(BaseModel):
     flagged_numeric_count: int = 0
     budget_exceeded: bool = False
 
+    # The pinned models/parser/prompt/app version behind the answer (Milestone
+    # 7.5). Recording it on the trace makes the reproducibility stamp part of the
+    # auditable request record, not just the response body.
+    version_manifest: VersionManifest | None = None
+
     error: str | None = None
 
     @property
@@ -128,6 +134,10 @@ class RequestTrace(BaseModel):
             "abstained": self.abstained,
             "flagged_numeric_count": self.flagged_numeric_count,
             "budget_exceeded": self.budget_exceeded,
+            "prompt_version": (
+                self.version_manifest.prompt_version if self.version_manifest else None
+            ),
+            "app_version": (self.version_manifest.app_version if self.version_manifest else None),
             "error": self.error,
         }
 
@@ -227,6 +237,7 @@ def trace_from_agent_answer(
     trace.abstained = answer.abstained
     trace.flagged_numeric_count = count_flagged_numerics(answer)
     trace.budget_exceeded = answer.budget_exceeded
+    trace.version_manifest = answer.version_manifest
     trace.tokens_in = tokens_in
     trace.tokens_out = tokens_out
     return trace

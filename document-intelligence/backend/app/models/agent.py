@@ -22,6 +22,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from app.core.versioning import VersionManifest, build_version_manifest
 from app.models.grounding import Citation, GroundedAnswer
 
 
@@ -48,6 +49,11 @@ class AgentAnswer(BaseModel):
     (``abstained=True``). ``grounded`` holds the enforced grounding verdict; its
     citations record ``source_class`` so document and web facts are always
     separable and web facts can never masquerade as document facts.
+
+    ``version_manifest`` stamps the pinned models/parser/prompt/app version that
+    produced the turn (Milestone 7.5), making every answer reproducible and
+    auditable. It defaults to the current release manifest so any construction site
+    carries it without extra wiring.
     """
 
     question: str
@@ -58,6 +64,7 @@ class AgentAnswer(BaseModel):
     abstained: bool = False
     tool_calls_used: int = 0
     budget_exceeded: bool = False
+    version_manifest: VersionManifest = Field(default_factory=build_version_manifest)
 
     @property
     def has_web_citations(self) -> bool:

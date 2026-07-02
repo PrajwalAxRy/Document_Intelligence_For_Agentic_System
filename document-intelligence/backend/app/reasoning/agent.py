@@ -39,6 +39,7 @@ from typing import Any
 from app.core import llm
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
+from app.core.versioning import build_version_manifest
 from app.models.agent import AgentAnswer, ToolCallRecord
 from app.models.grounding import Citation, GroundedAnswer, SourceClass
 from app.models.retrieval import SearchResult
@@ -54,7 +55,10 @@ from app.reasoning.tools import (
 
 log = get_logger(__name__)
 
-
+# This agent system prompt is versioned by app.core.versioning.PROMPT_VERSION: any
+# material edit below must be accompanied by a PROMPT_VERSION bump so answers
+# produced before/after the change are distinguishable in the reproducibility
+# manifest stamped on every AgentAnswer.
 _SYSTEM_PROMPT = """\
 You are a meticulous financial-document analyst agent answering questions about a
 Red Herring Prospectus (RHP). You have retrieval, table-QA, calculator, entity,
@@ -260,6 +264,9 @@ def run_agent(
         abstained=grounded.abstained,
         tool_calls_used=tool_calls_used,
         budget_exceeded=budget_exceeded,
+        # Stamp the pinned models/parser/prompt/app version behind THIS turn from
+        # the same settings the loop ran under, so the answer is reproducible.
+        version_manifest=build_version_manifest(cfg),
     )
 
 

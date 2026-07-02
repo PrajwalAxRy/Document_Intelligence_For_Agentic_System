@@ -322,6 +322,7 @@ def _to_chat_response(question: str, answer: AgentAnswer) -> ChatResponse:
         source_classes=source_classes,
         tool_calls_used=answer.tool_calls_used,
         budget_exceeded=answer.budget_exceeded,
+        versions=answer.version_manifest,
     )
 
 

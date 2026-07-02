@@ -34,6 +34,14 @@ RUN uv pip install --system --no-cache .
 COPY app ./app
 COPY scripts ./scripts
 
+# Run as an unprivileged user (defence in depth): the runtime image installs no
+# dev/test dependencies (`uv pip install .` resolves only the runtime deps from
+# pyproject, not the [dependency-groups] dev group), and the process owns no files
+# it needs to write. Create a non-root user and drop to it.
+RUN useradd --create-home --uid 10001 appuser \
+    && chown -R appuser:appuser /app
+USER appuser
+
 EXPOSE 8000
 
 # Liveness: the app's own /health endpoint (no DB/Qdrant/LLM dependency).

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from app.core.versioning import VersionManifest, build_version_manifest
 from app.models.grounding import SourceClass
 
 # ── Ingest ────────────────────────────────────────────────────────────────────
@@ -124,6 +125,13 @@ class ChatResponse(BaseModel):
     )
     tool_calls_used: int = 0
     budget_exceeded: bool = False
+    versions: VersionManifest = Field(
+        default_factory=build_version_manifest,
+        description=(
+            "Pinned models/parser/prompt/app version that produced this answer "
+            "(Milestone 7.5) — the reproducibility/audit stamp."
+        ),
+    )
 
 
 # ── Sessions (multi-turn chat, Milestone 5.2) ───────────────────────────────────
