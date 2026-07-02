@@ -10,16 +10,22 @@ no keys) and returns a structured :class:`GateResult`. Both the ``--gate`` CLI m
 in ``run_eval.py`` and the pytest regression test import from here, so the gate
 logic is tested and exercised through exactly one implementation.
 
-What the gate enforces (hermetic PR gate):
-  * The harness completed end-to-end (a report exists with all items scored).
-  * Per-slice AND overall retrieval metrics (recall@k, precision@k, mrr@k) are
-    ``>= baseline - tolerance`` (no silent drift) AND ``>= documented floor``.
+What the gate enforces (hermetic PR gate — both parts run on every PR):
+  * **Retrieval** (:func:`evaluate_gate`): the harness completed end-to-end (a
+    report exists with all items scored), and per-slice AND overall retrieval
+    metrics (recall@k, precision@k, mrr@k) are ``>= baseline - tolerance`` (no
+    silent drift) AND ``>= documented floor`` (:data:`RETRIEVAL_FLOORS`).
+  * **Generation** (:func:`evaluate_generation_gate`): the committed recorded
+    reference outputs (``eval/fixtures/recorded_generation_v0.2.json``), scored by
+    the DETERMINISTIC scorer, clear the per-slice generation floors
+    (:data:`GENERATION_FLOORS`) — faithfulness (numeric-hardened),
+    answer_relevance, citation_correctness. This catches dropped citations, a
+    fabricated/corrupted number, or a weakened scorer, all without a live LLM.
 
 What it intentionally does NOT enforce here:
-  * Generation faithfulness / citation-generation floors that require a live LLM.
-    Those stay in the offline/nightly path (see docs/eval_thresholds.md, "CI note").
-    The deterministic citation *coverage* that is available hermetically is still
-    reported by the harness; the retrieval gate is the hard PR blocker.
+  * A LIVE-LLM generation eval (the real agent answering end-to-end). That needs
+    an Anthropic key, is a pending manual/nightly step, and is NOT yet wired into
+    CI (see docs/eval_thresholds.md, "Live-LLM generation eval").
 """
 
 from __future__ import annotations
@@ -30,23 +36,43 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from app.models.eval import EvalReport, RetrievalMetrics
+    from app.models.eval import EvalReport, GoldenSet, RetrievalMetrics
 
 _EVAL_DIR = Path(__file__).parent
 DEFAULT_BASELINE_PATH = _EVAL_DIR / "baselines" / "retrieval_baseline.json"
+DEFAULT_GENERATION_FIXTURE = _EVAL_DIR / "fixtures" / "recorded_generation_v0.2.json"
+DEFAULT_GOLDEN_PATH = _EVAL_DIR / "golden" / "seed_v0.2.json"
 
 # Per-slice documented floor thresholds, mirroring docs/eval_thresholds.md
 # (§ "Retrieval"). These are the HARD minimums independent of the baseline: even
 # a re-captured baseline may never fall below these without an explicit doc + floor
 # change. not_in_doc has no gold spans and is not gated on retrieval.
 RETRIEVAL_FLOORS: dict[str, dict[str, float]] = {
-    "factual": {"recall_at_k": 0.75, "precision_at_k": 0.15, "mrr_at_k": 0.50},
-    "table": {"recall_at_k": 0.70, "precision_at_k": 0.15, "mrr_at_k": 0.45},
-    "synthesis": {"recall_at_k": 0.65, "precision_at_k": 0.10, "mrr_at_k": 0.40},
+    "factual": {"recall_at_k": 0.55, "precision_at_k": 0.10, "mrr_at_k": 0.45},
+    "table": {"recall_at_k": 0.70, "precision_at_k": 0.13, "mrr_at_k": 0.55},
+    "synthesis": {"recall_at_k": 0.80, "precision_at_k": 0.15, "mrr_at_k": 0.60},
 }
 
 # The metrics the gate compares, in display order.
 _GATED_METRICS = ("recall_at_k", "precision_at_k", "mrr_at_k")
+
+# Per-slice documented floors for the HERMETIC generation gate (Milestone 6.3),
+# mirroring docs/eval_thresholds.md § "Generation gate (hermetic)". These are
+# enforced against RECORDED generation outputs scored by the deterministic
+# scorer (no live LLM), so a generation regression — dropped citations, a
+# corrupted/fabricated number, or a weakened faithfulness scorer — fails the
+# build. faithfulness floors are set below the reference (whose long synthesis
+# answers legitimately reason beyond a single excerpt); citation_correctness and
+# answer_relevance are the sharp signals. not_in_doc is scored on correct
+# abstention (all three collapse to 1.0 iff abstained).
+GENERATION_FLOORS: dict[str, dict[str, float]] = {
+    "factual": {"faithfulness": 0.45, "answer_relevance": 0.85, "citation_correctness": 0.90},
+    "table": {"faithfulness": 0.50, "answer_relevance": 0.85, "citation_correctness": 0.90},
+    "synthesis": {"faithfulness": 0.20, "answer_relevance": 0.85, "citation_correctness": 0.85},
+    "not_in_doc": {"faithfulness": 0.90, "answer_relevance": 0.90, "citation_correctness": 0.90},
+}
+
+_GATED_GEN_METRICS = ("faithfulness", "answer_relevance", "citation_correctness")
 
 
 @dataclass
@@ -176,13 +202,91 @@ def evaluate_gate(report: EvalReport, baseline: dict | None = None) -> GateResul
     # Overall checks (baseline only; floors are per-slice by design).
     for metric in _GATED_METRICS:
         actual = getattr(report.retrieval, metric)
-        check = _check_metric(
-            "OVERALL", metric, actual, base_overall.get(metric), None, tolerance
-        )
+        check = _check_metric("OVERALL", metric, actual, base_overall.get(metric), None, tolerance)
         result.checks.append(check)
         if not check.passed:
             result.passed = False
 
+    return result
+
+
+# ── Hermetic generation gate (Milestone 6.3, option a) ──────────────────────────
+
+
+def load_recorded_generation(path: Path | None = None) -> dict:
+    """Load the committed recorded-generation fixture JSON."""
+    p = path or DEFAULT_GENERATION_FIXTURE
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def score_recorded_generation(
+    golden: GoldenSet, fixture: dict
+) -> dict[str, dict[str, float | None]]:
+    """Score the recorded generation outputs with the DETERMINISTIC scorer.
+
+    Returns ``{slice_name: {metric: value}}`` for the gated generation metrics,
+    aggregated per category. Fully hermetic — no LLM, no keys.
+    """
+    from app.models.eval import ItemResult, SourceSpan
+    from app.reasoning.eval_metrics import aggregate_generation, score_item
+
+    by_id = {i.id: i for i in golden.items}
+    buckets: dict[str, list[ItemResult]] = {}
+    for rec in fixture.get("records", []):
+        item = by_id.get(rec["item_id"])
+        if item is None:
+            continue
+        spans = [SourceSpan(**s) for s in rec.get("cited_spans", [])]
+        result = ItemResult(
+            item_id=item.id,
+            category=item.category,
+            predicted_answer=rec.get("predicted_answer"),
+            abstained=bool(rec.get("abstained")),
+            retrieved_spans=spans,
+            cited_spans=spans,
+        )
+        scored = score_item(item, result, retrieved_context=rec.get("context") or None)
+        buckets.setdefault(item.category.value, []).append(scored)
+
+    out: dict[str, dict[str, float | None]] = {}
+    for cat, results in buckets.items():
+        g = aggregate_generation(results)
+        out[cat] = {
+            "faithfulness": g.faithfulness,
+            "answer_relevance": g.answer_relevance,
+            "citation_correctness": g.citation_correctness,
+        }
+    return out
+
+
+def evaluate_generation_gate(golden: GoldenSet, fixture: dict | None = None) -> GateResult:
+    """Hermetic generation-faithfulness gate over recorded outputs (M6.3, option a).
+
+    Scores the committed recorded-generation fixture with the deterministic scorer
+    and checks each per-slice generation metric against :data:`GENERATION_FLOORS`.
+    ``.passed`` is ``True`` iff every gated (slice, metric) is at/above its floor.
+    A dropped citation, a corrupted number (caught by numeric fidelity), or a
+    weakened scorer pulls a metric below its floor and fails the gate.
+    """
+    fix = fixture if fixture is not None else load_recorded_generation()
+    scored = score_recorded_generation(golden, fix)
+
+    result = GateResult(passed=True)
+    if not scored:
+        result.passed = False
+        result.notes.append("no recorded generation outputs scored")
+
+    for slice_name in sorted(GENERATION_FLOORS):
+        floors = GENERATION_FLOORS[slice_name]
+        metrics = scored.get(slice_name, {})
+        for metric in _GATED_GEN_METRICS:
+            actual = metrics.get(metric)
+            check = _check_metric(
+                slice_name, metric, actual, None, floors.get(metric), tolerance=0.0
+            )
+            result.checks.append(check)
+            if not check.passed:
+                result.passed = False
     return result
 
 

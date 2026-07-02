@@ -110,6 +110,36 @@ def test_wrong_answer_has_low_faithfulness_and_relevance() -> None:
     assert gen.answer_relevance is not None and gen.answer_relevance < 0.3
 
 
+def test_wrong_number_is_caught_by_numeric_fidelity() -> None:
+    """A wrong-relationship numeric answer that shares almost every non-numeric
+    token with the evidence must still score LOW on faithfulness — the numeric
+    guard, not bag-of-tokens overlap, is what catches it."""
+    item = _factual_item()  # evidence: "...achieved 54 % overall accuracy"
+    # Same words as the evidence, but the number is wrong (72% instead of 54%).
+    result = ItemResult(
+        item_id=item.id,
+        category=item.category,
+        predicted_answer="The Voyage finance-2 model achieved 72% overall accuracy.",
+        retrieved_spans=[SourceSpan(page=1, section="The Results")],
+        cited_spans=[SourceSpan(page=1, section="The Results")],
+    )
+    gen = DeterministicScorer().score(
+        item, result, retrieved_context=[item.source_spans[0].excerpt or ""]
+    )
+    # The only numeric literal (72%) is absent from the evidence -> numeric
+    # fidelity 0.0 -> faithfulness capped at 0.0, despite high token overlap.
+    assert gen.faithfulness == 0.0
+
+    # Control: the correct number (54%) is supported -> faithfulness stays high.
+    good = result.model_copy(
+        update={"predicted_answer": "The Voyage finance-2 model achieved 54% overall accuracy."}
+    )
+    gen_good = DeterministicScorer().score(
+        item, good, retrieved_context=[item.source_spans[0].excerpt or ""]
+    )
+    assert gen_good.faithfulness is not None and gen_good.faithfulness >= 0.8
+
+
 def test_retrieved_but_uncited_drops_citation_correctness() -> None:
     item = _factual_item()
     result = ItemResult(

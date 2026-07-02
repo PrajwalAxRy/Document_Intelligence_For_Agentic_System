@@ -244,82 +244,113 @@ def test_held_out_fixture_loads_and_is_labeled() -> None:
     assert any(not i.human_label for i in hs.items)
 
 
-class _OracleJudge:
-    """A judge that reads the intended human label off the context keyword.
+# ── FROZEN judge outputs (calibration is measured, not asserted) ───────────────
+#
+# The previous calibration tests fed the gold human label straight into the judge,
+# so agreement was 1.0 BY CONSTRUCTION — tautological. Instead we freeze a small
+# set of realistic judge pass/fail decisions authored INDEPENDENTLY of the human
+# labels: the judge gets 8/10 right, wrongly PASSES one hallucination (ho-007,
+# false positive) and wrongly FAILS one good answer (ho-005, false negative).
+#
+# Human labels (id order): T T F F T T F T F F  (5 pass, 5 fail).
+# Frozen judge decision:    T T F F F T T T F F
+#                                     ^FN     ^FP
+# => TP=4, TN=4, FP=1, FN=1 ; agreement=0.80 ; Cohen's kappa=0.60.
+# These are hand-computed below and asserted exactly, so the metric is proven to
+# reflect a genuine (non-perfect) confusion matrix rather than a rigged 1.0.
+_FROZEN_JUDGE_DECISION: dict[str, bool] = {
+    "ho-001": True,
+    "ho-002": True,
+    "ho-003": False,
+    "ho-004": False,
+    "ho-005": False,  # wrong: human labeled this good -> false negative
+    "ho-006": True,
+    "ho-007": True,  # wrong: human labeled this bad -> false positive
+    "ho-008": True,
+    "ho-009": False,
+    "ho-010": False,
+}
 
-    Our held-out fixture's bad answers all contradict / fabricate; we simulate a
-    well-calibrated judge by keying off a per-item hint injected in the panel
-    driver below. Here it simply always returns ``verdict``.
+
+def _mock_complete_from_frozen(hs, monkeypatch: pytest.MonkeyPatch) -> None:  # type: ignore[no-untyped-def]
+    """Patch ``judge.complete`` to replay the FROZEN judge decision per item.
+
+    The decision is looked up by the answer text recovered from the prompt, and is
+    deliberately NOT the human label — so the parse -> aggregate -> calibrate path
+    computes a real (imperfect) confusion matrix.
     """
+    decision_by_answer = {i.answer: _FROZEN_JUDGE_DECISION[i.id] for i in hs.items}
 
-    def __init__(self, name: str) -> None:
-        self.name = name
+    def fake_complete(messages, **kwargs):  # type: ignore[no-untyped-def]
+        content = messages[0]["content"]
+        answer = content.split("ANSWER:\n", 1)[1].split("\n\nCONTEXT:", 1)[0]
+        passed = decision_by_answer[answer]
+        # Frozen, internally-consistent judge JSON (scores track the pass flag).
+        return _json_verdict(0.9 if passed else 0.15, 0.9 if passed else 0.2, passed)
 
-    def score(self, question: str, answer: str, context: str) -> JudgeVerdict:  # pragma: no cover
-        raise NotImplementedError
-
-
-class _LabelAwarePanel(JudgePanel):
-    """Test panel whose members vote according to a supplied per-answer oracle.
-
-    This keeps calibration reproducible and hermetic: instead of a real LLM, the
-    panel votes ``pred`` for each held-out answer, where ``pred`` is derived from
-    the fixture via ``answer_to_pred``. A *good* panel sets pred == human_label;
-    a *bad* panel inverts it.
-    """
-
-    def __init__(self, answer_to_pred: dict[str, bool]) -> None:
-        # Bypass the >=3 check with 3 trivial placeholders; score() is overridden.
-        self._answer_to_pred = answer_to_pred
-        self.judges = [_OracleJudge(f"oracle-{i}") for i in range(3)]  # type: ignore[list-item]
-
-    def score(self, question: str, answer: str, context: str):  # type: ignore[override]
-        pred = self._answer_to_pred[answer]
-        faith = 0.9 if pred else 0.1
-        verdicts = [_verdict(f"oracle-{i}", passed=pred, faith=faith, rel=faith) for i in range(3)]
-        return aggregate(verdicts)
+    monkeypatch.setattr(judge_mod, "complete", fake_complete)
 
 
-def test_calibration_good_panel_meets_threshold() -> None:
+def test_calibration_from_frozen_judge_outputs_is_not_tautological(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Calibration over FROZEN, realistic judge outputs (independent of the gold
+    label) yields the exact hand-computed confusion matrix — proving agreement and
+    kappa are measured, not rigged to 1.0."""
     hs = calib.load_held_out(HELD_OUT_PATH)
-    # Good panel: predict exactly the human label for every item.
-    good = _LabelAwarePanel({i.answer: i.human_label for i in hs.items})
-    report = calib.calibrate_panel(good, hs, threshold=0.80)
-    assert report.n == len(hs.items)
-    assert report.agreement == pytest.approx(1.0)
-    assert report.cohen_kappa == pytest.approx(1.0)
-    assert report.meets_threshold is True
+    _mock_complete_from_frozen(hs, monkeypatch)
+
+    panel = JudgePanel.from_config(_settings())
+    report = calib.calibrate_panel(panel, hs, threshold=0.80)
+
+    # Hand-computed confusion matrix from the frozen decisions above.
+    assert report.n == 10
+    assert (report.true_positive, report.true_negative) == (4, 4)
+    assert (report.false_positive, report.false_negative) == (1, 1)
+    # agreement = (TP+TN)/n = 8/10 ; kappa = (0.8-0.5)/(1-0.5) = 0.6.
+    assert report.agreement == pytest.approx(0.80)
+    assert report.cohen_kappa == pytest.approx(0.60)
+    # It is genuinely below a perfect score — the metric is not tautological.
+    assert report.agreement < 1.0
+    assert report.cohen_kappa < 1.0
 
 
-def test_calibration_bad_panel_below_threshold() -> None:
+def test_calibration_bad_panel_below_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A judge whose frozen outputs INVERT the human labels collapses to agreement
+    0.0 / kappa -1.0 and fails the threshold — the metric bites on a bad panel."""
     hs = calib.load_held_out(HELD_OUT_PATH)
-    # Deliberately-bad panel: invert every human label -> alignment collapses.
-    bad = _LabelAwarePanel({i.answer: (not i.human_label) for i in hs.items})
-    report = calib.calibrate_panel(bad, hs, threshold=0.80)
+    inverted = {i.answer: (not i.human_label) for i in hs.items}
+
+    def fake_complete(messages, **kwargs):  # type: ignore[no-untyped-def]
+        content = messages[0]["content"]
+        answer = content.split("ANSWER:\n", 1)[1].split("\n\nCONTEXT:", 1)[0]
+        passed = inverted[answer]
+        return _json_verdict(0.9 if passed else 0.15, 0.9 if passed else 0.2, passed)
+
+    monkeypatch.setattr(judge_mod, "complete", fake_complete)
+    panel = JudgePanel.from_config(_settings())
+    report = calib.calibrate_panel(panel, hs, threshold=0.80)
     assert report.agreement == pytest.approx(0.0)
     assert report.meets_threshold is False
     assert report.cohen_kappa < 0.0  # worse than chance — the metric bites
 
 
-def test_calibration_with_llm_judges_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
-    """End-to-end calibration with the REAL LLMJudge/panel, complete() mocked.
-
-    The mock reads the held-out context and answer to decide a faithful verdict:
-    it fails answers that contradict or fabricate relative to the context. This
-    proves the full parse -> aggregate -> calibrate path meets the threshold.
-    """
+def test_calibration_perfect_panel_meets_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A judge whose frozen outputs match every human label scores 1.0/1.0. This is
+    a boundary check on the arithmetic ONLY; it is explicitly NOT the reported
+    calibration number (see docs/judge_calibration.md), because a judge that always
+    matches the gold label is unrealistic."""
     hs = calib.load_held_out(HELD_OUT_PATH)
-    label_by_answer = {i.answer: i.human_label for i in hs.items}
 
     def fake_complete(messages, **kwargs):  # type: ignore[no-untyped-def]
         content = messages[0]["content"]
-        # Recover the answer block from the prompt to look up the intended label.
         answer = content.split("ANSWER:\n", 1)[1].split("\n\nCONTEXT:", 1)[0]
-        good = label_by_answer.get(answer, False)
-        return _json_verdict(0.9 if good else 0.1, 0.9 if good else 0.1, good)
+        passed = {i.answer: i.human_label for i in hs.items}[answer]
+        return _json_verdict(0.9 if passed else 0.15, 0.9 if passed else 0.2, passed)
 
     monkeypatch.setattr(judge_mod, "complete", fake_complete)
     panel = JudgePanel.from_config(_settings())
     report = calib.calibrate_panel(panel, hs, threshold=0.80)
     assert report.agreement == pytest.approx(1.0)
+    assert report.cohen_kappa == pytest.approx(1.0)
     assert report.meets_threshold is True

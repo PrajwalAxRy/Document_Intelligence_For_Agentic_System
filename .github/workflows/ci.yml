@@ -48,12 +48,15 @@ jobs:
         working-directory: document-intelligence/backend
         run: uv run pytest
 
-      # Hermetic retrieval regression gate (Milestone 6.3). No API keys / Qdrant:
-      # dense search fails and retrieval degrades to the BM25-only path, exactly as
-      # the committed baseline was captured. Fails the build on a threshold breach
-      # (per-slice + overall recall/precision/mrr below baseline-tolerance or below
-      # the documented floors in docs/eval_thresholds.md). Generation faithfulness
-      # floors that need a live LLM run in the offline/nightly job, not here.
+      # Hermetic eval regression gate (Milestone 6.3). No API keys / Qdrant: dense
+      # search fails and retrieval degrades to the BM25-only path, exactly as the
+      # committed baseline was captured. Runs TWO hermetic gates and fails the build
+      # on either breach: (A) retrieval — per-slice + overall recall/precision/mrr
+      # below baseline-tolerance or below the documented floors; (B) generation —
+      # recorded reference outputs scored by the deterministic scorer below the
+      # documented generation floors (docs/eval_thresholds.md). A LIVE-LLM
+      # generation eval (real agent answers) is a pending manual/nightly step and is
+      # NOT run here.
       - name: Eval regression gate
         working-directory: document-intelligence
         # A dummy ANTHROPIC_API_KEY satisfies Settings validation; it is never used

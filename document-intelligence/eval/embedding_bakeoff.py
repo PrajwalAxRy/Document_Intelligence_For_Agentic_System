@@ -37,11 +37,12 @@ if not _in_venv():
         sys.exit(result.returncode)
 
 sys.path.insert(0, str(_BACKEND))
+sys.path.insert(0, str(Path(__file__).parent))
+
+from corpus import SAMPLE_DOC, build_eval_chunks  # noqa: E402
 
 from app.models.eval import GoldenSet  # noqa: E402
-from app.indexing.bm25 import BM25Index  # noqa: E402
 from app.models.chunks import Chunk, ChunkMetadata, ChunkType  # noqa: E402
-from app.retrieval.sparse import build_bm25_index  # noqa: E402
 
 GOLDEN_DIR = Path(__file__).parent / "golden"
 REPORTS_DIR = Path(__file__).parent / "reports"
@@ -68,11 +69,23 @@ CANDIDATES = [
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
+
 def _load_chunks_from_docs(docs_dir: Path) -> list[Chunk]:
-    """Build a minimal chunk list from text files in docs_dir."""
+    """Build the chunk corpus from text files in ``docs_dir``.
+
+    For the eval sample document (``tiger.txt``) this reuses the shared, multi-page
+    :func:`eval.corpus.build_eval_chunks` so the chunk/page map matches the one the
+    golden set's ``source_spans`` were aligned against — otherwise recall/MRR here
+    would be measured against a different page layout than the golden pages. Any
+    other ``.txt`` docs fall back to a paragraph split.
+    """
     chunks: list[Chunk] = []
     idx = 0
     for path in sorted(docs_dir.glob("*.txt")):
+        if path.resolve() == SAMPLE_DOC.resolve():
+            chunks.extend(build_eval_chunks(path))
+            idx = len(chunks)
+            continue
         text = path.read_text(encoding="utf-8", errors="ignore")
         for para in (p.strip() for p in text.split("\n\n") if len(p.strip()) > 50):
             meta = ChunkMetadata(
@@ -150,8 +163,6 @@ def _evaluate_candidate(
     k: int = 5,
 ) -> dict[str, Any]:
     """Embed all chunks + queries with a given model and compute retrieval metrics."""
-    from app.core.config import EmbeddingProvider, Settings
-
     try:
         # Override embedding settings for this candidate
         import os
@@ -161,6 +172,7 @@ def _evaluate_candidate(
 
         if provider_str == "openai":
             from openai import OpenAI
+
             api_key = os.environ.get("OPENAI_API_KEY", "")
             if not api_key:
                 return {"error": "OPENAI_API_KEY not set", "skipped": True}
@@ -170,7 +182,7 @@ def _evaluate_candidate(
             batch_size = 64
             chunk_vecs: list[list[float]] = []
             for i in range(0, len(chunk_texts), batch_size):
-                resp = client.embeddings.create(model=model, input=chunk_texts[i:i+batch_size])
+                resp = client.embeddings.create(model=model, input=chunk_texts[i : i + batch_size])
                 chunk_vecs.extend(item.embedding for item in resp.data)
         elif provider_str == "voyageai":
             try:
@@ -219,6 +231,7 @@ def _evaluate_candidate(
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Embedding model bake-off")
     parser.add_argument(
@@ -228,7 +241,7 @@ def main() -> None:
         help="Directory of .txt documents to build the chunk corpus from",
     )
     parser.add_argument("--k", type=int, default=5, help="Recall@k / MRR@k cutoff")
-    parser.add_argument("--golden", type=Path, default=GOLDEN_DIR / "seed_v0.1.json")
+    parser.add_argument("--golden", type=Path, default=GOLDEN_DIR / "seed_v0.2.json")
     args = parser.parse_args()
 
     golden_raw = json.loads(args.golden.read_text(encoding="utf-8"))

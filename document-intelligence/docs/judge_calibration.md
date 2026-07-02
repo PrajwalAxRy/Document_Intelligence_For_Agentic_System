@@ -110,24 +110,49 @@ clear on the held-out set before its verdicts are trusted for high-stakes use.
 A panel below the threshold must not be used inline or offline until its prompt /
 composition is fixed and re-calibrated.
 
-### Calibration numbers (reproducible, hermetic)
+### Calibration numbers (computed from FIXED judge-output fixtures — NOT live)
 
 The held-out fixture has 10 human-labeled rows: 5 good (faithful + relevant)
 answers labeled `true`, and 5 hallucinated / contradicted / off-topic answers
-labeled `false`. Calibration is computed in CI with **mocked** judges (no live
-LLM) so the numbers are reproducible:
+labeled `false`.
 
-| Panel | Agreement | Cohen's kappa | Meets threshold (≥ 0.80) |
+**These numbers are computed from FIXED, hand-authored judge output text — not a
+live Claude panel.** An earlier version fed the gold human label straight into
+the judge, so agreement was `1.00` *by construction* (tautological). It now
+replays a small set of **frozen judge responses authored independently of the
+human labels**, so the confusion matrix and the derived agreement / kappa are
+genuinely non-trivial. The frozen judge gets 8 of 10 right — it wrongly PASSES one
+hallucination (`ho-007`, a false positive) and wrongly FAILS one good answer
+(`ho-005`, a false negative):
+
+```
+Human labels (id order):  T T F F T T F T F F
+Frozen judge decision:    T T F F F T T T F F
+                                  ^FN     ^FP
+```
+
+Hand-computed confusion matrix: **TP=4, TN=4, FP=1, FN=1** (n=10), which the test
+asserts exactly:
+
+| Panel (frozen judge outputs) | Agreement | Cohen's kappa | Meets threshold (≥ 0.80) |
 |---|---|---|---|
-| Well-calibrated panel (verdicts track human intent) | **1.00** | **1.00** | ✅ yes |
-| Deliberately-bad panel (inverts every label) | 0.00 | −1.00 | ❌ no |
+| Realistic partially-aligned panel (8/10, 1 FP + 1 FN) | **0.80** | **0.60** | ✅ yes (at boundary) |
+| Deliberately-bad panel (frozen outputs invert every label) | 0.00 | −1.00 | ❌ no |
 
-The bad-panel row proves the metric bites: a panel that disagrees with humans
-falls far below the threshold and is correctly rejected. See
-`backend/tests/test_judge.py` (`test_calibration_good_panel_meets_threshold`,
-`test_calibration_bad_panel_below_threshold`,
-`test_calibration_with_llm_judges_mocked`).
+A perfect `1.00 / 1.00` panel is *also* checked, but only as a boundary test of
+the arithmetic (`test_calibration_perfect_panel_meets_threshold`); it is **not**
+the reported calibration number, because a judge that always matches the gold
+label is unrealistic. The bad-panel row proves the metric bites. See
+`backend/tests/test_judge.py`
+(`test_calibration_from_frozen_judge_outputs_is_not_tautological`,
+`test_calibration_bad_panel_below_threshold`).
 
-When live Anthropic keys are available, re-run calibration with the real panel
-against the same fixture (extend it toward the golden-set sizing guidance,
-~246 items/slice) and record the observed agreement / kappa here.
+### Live alignment (PENDING — not yet run)
+
+The number that actually validates the production panel — the **live Anthropic
+panel's** agreement / kappa against this held-out set — is **not yet measured**.
+It requires live keys and is a pending manual/nightly step (extend the fixture
+toward the golden-set sizing guidance, ~246 items/slice, then record the observed
+agreement / kappa here). Until then, the hermetic numbers above validate only the
+parse → aggregate → calibrate *arithmetic*, not the live judge prompt's real
+alignment with humans.

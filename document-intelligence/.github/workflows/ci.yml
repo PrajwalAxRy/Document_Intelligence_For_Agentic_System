@@ -46,3 +46,16 @@ jobs:
       - name: Run tests
         working-directory: backend
         run: uv run pytest
+
+      # Hermetic eval regression gate (Milestone 6.3). Runs TWO hermetic gates and
+      # fails the build on either breach: (A) retrieval — per-slice + overall
+      # recall/precision/mrr below baseline-tolerance or the documented floors;
+      # (B) generation — recorded reference outputs scored by the deterministic
+      # scorer below the documented generation floors (docs/eval_thresholds.md).
+      # A LIVE-LLM generation eval is a pending manual/nightly step, NOT run here.
+      # NOTE: the ACTIVE workflow is the repo-root copy; this reference copy mirrors
+      # it. The dummy key satisfies Settings validation only (gate runs BM25-only).
+      - name: Eval regression gate
+        env:
+          ANTHROPIC_API_KEY: test-ci-key
+        run: uv --project backend run python eval/run_eval.py --pipeline retrieval --gate

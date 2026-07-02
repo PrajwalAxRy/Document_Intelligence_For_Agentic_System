@@ -13,7 +13,7 @@
     "not_in_doc has no gold spans, so its retrieval metrics are null and not gated."
   ],
   "golden_set": "seed_v0.2.json",
-  "golden_set_version": "0.2",
+  "golden_set_version": "0.2.0",
   "pipeline": "retrieval",
   "scorer": "deterministic",
   "environment": "hermetic (no OPENAI/Qdrant; BM25-only degrade path)",
@@ -21,28 +21,28 @@
   "tolerance": 0.05,
   "k": 5,
   "overall": {
-    "precision_at_k": 0.2,
-    "recall_at_k": 1.0,
-    "mrr_at_k": 1.0
+    "precision_at_k": 0.16666666666666666,
+    "recall_at_k": 0.8166666666666667,
+    "mrr_at_k": 0.6577777777777778
   },
   "slices": {
     "factual": {
       "count": 9,
-      "precision_at_k": 0.2,
-      "recall_at_k": 1.0,
-      "mrr_at_k": 1.0
+      "precision_at_k": 0.13333333333333336,
+      "recall_at_k": 0.6666666666666666,
+      "mrr_at_k": 0.5777777777777778
     },
     "table": {
       "count": 13,
-      "precision_at_k": 0.2,
-      "recall_at_k": 1.0,
-      "mrr_at_k": 1.0
+      "precision_at_k": 0.16923076923076924,
+      "recall_at_k": 0.8461538461538461,
+      "mrr_at_k": 0.6794871794871795
     },
     "synthesis": {
       "count": 8,
       "precision_at_k": 0.2,
-      "recall_at_k": 1.0,
-      "mrr_at_k": 1.0
+      "recall_at_k": 0.9375,
+      "mrr_at_k": 0.7125
     }
   }
 }

@@ -104,33 +104,20 @@ def _make_retrieval_pipeline(rerank: bool = False):  # type: ignore[no-untyped-d
         if _state.get("ready"):
             return True
         try:
+            from corpus import SAMPLE_DOC, build_eval_chunks
+
             from app.retrieval.sparse import build_bm25_index
 
-            sample_txt = Path(__file__).parent / "sample_docs" / "tiger.txt"
-            if not sample_txt.exists():
+            if not SAMPLE_DOC.exists():
                 print(
                     "  [WARN] eval/sample_docs/tiger.txt not found — retrieval pipeline unavailable"
                 )
                 return False
 
-            text = sample_txt.read_text(encoding="utf-8", errors="ignore")
-            # Build a minimal chunk_map from the raw text (paragraph-split)
-            from app.models.chunks import Chunk, ChunkMetadata, ChunkType
-
-            paragraphs = [p.strip() for p in text.split("\n\n") if len(p.strip()) > 50]
-            chunks: list[Chunk] = []
-            for i, para in enumerate(paragraphs):
-                meta = ChunkMetadata(
-                    doc_id="tiger",
-                    doc_version="v1",
-                    parser="text",
-                    page_start=max(1, i // 3 + 1),
-                    page_end=max(1, i // 3 + 1),
-                    content_type=ChunkType.text,
-                    char_count=len(para),
-                )
-                chunks.append(Chunk(chunk_id=f"p{i}", text=para, metadata=meta))
-
+            # Deterministic, multi-page chunking shared with the golden-span
+            # alignment (eval/corpus.py) so gold pages compare against the CORRECT
+            # chunk, not a single toothless page-1 blob.
+            chunks = build_eval_chunks()
             idx = build_bm25_index(chunks)
             _state["bm25_index"] = idx
             _state["chunk_map"] = {c.chunk_id: c for c in chunks}
@@ -157,12 +144,15 @@ def _make_retrieval_pipeline(rerank: bool = False):  # type: ignore[no-untyped-d
         hit_pages = _hit_pages(top_k)
 
         relevant_retrieved = len(gold_pages & hit_pages)
-        precision = relevant_retrieved / k if k > 0 else 0.0
+        # Precision@k over the actual top-k retrieved (not a fixed /k), so a run
+        # returning fewer than k results is not penalised for phantom slots.
+        precision = relevant_retrieved / len(top_k) if top_k else 0.0
         recall = relevant_retrieved / len(gold_pages) if gold_pages else 0.0
 
-        # MRR: rank of first relevant hit
+        # MRR@k: reciprocal rank of the first relevant hit WITHIN the top-k window
+        # (consistent with the documented @k semantics; a hit at rank > k is a miss).
         mrr = 0.0
-        for rank, r in enumerate(results, start=1):
+        for rank, r in enumerate(top_k, start=1):
             if any(r.metadata.page_start <= s.page <= r.metadata.page_end for s in gold_spans):
                 mrr = 1.0 / rank
                 break
@@ -236,32 +226,17 @@ def _make_agent_pipeline():  # type: ignore[no-untyped-def]
         if _state.get("ready"):
             return True
         try:
+            from corpus import SAMPLE_DOC, build_eval_chunks
+
             from app.core.config import get_settings
-            from app.models.chunks import Chunk, ChunkMetadata, ChunkType
             from app.reasoning.tools import ToolContext
             from app.retrieval.sparse import build_bm25_index
 
-            sample_txt = Path(__file__).parent / "sample_docs" / "tiger.txt"
-            if not sample_txt.exists():
+            if not SAMPLE_DOC.exists():
                 print("  [WARN] eval/sample_docs/tiger.txt not found — agent pipeline unavailable")
                 return False
 
-            text = sample_txt.read_text(encoding="utf-8", errors="ignore")
-            paragraphs = [p.strip() for p in text.split("\n\n") if len(p.strip()) > 50]
-            chunks: list[Chunk] = []
-            for i, para in enumerate(paragraphs):
-                meta = ChunkMetadata(
-                    doc_id="tiger",
-                    doc_version="v1",
-                    parser="text",
-                    page_start=max(1, i // 3 + 1),
-                    page_end=max(1, i // 3 + 1),
-                    node_id=f"n{i}",
-                    content_type=ChunkType.text,
-                    char_count=len(para),
-                )
-                chunks.append(Chunk(chunk_id=f"p{i}", text=para, metadata=meta))
-
+            chunks = build_eval_chunks()
             chunk_map = {c.chunk_id: c for c in chunks}
             ctx = ToolContext(
                 doc_version="v1",
@@ -438,30 +413,49 @@ def run_retrieval_report(
 
 
 def _run_gate(golden: GoldenSet, rerank: bool = False) -> None:
-    """Run the hermetic retrieval gate and ``sys.exit`` with 0 (pass) or 1 (fail)."""
-    from gate import evaluate_gate, format_gate_table, load_baseline  # noqa: E402
+    """Run the hermetic retrieval + generation gates and ``sys.exit`` 0/1.
+
+    Both gates are hermetic (deterministic scorer, no LLM/keys):
+      * retrieval — BM25-degrade path vs committed baseline + documented floors;
+      * generation — recorded reference outputs vs documented generation floors.
+    Either breach fails the build.
+    """
+    from gate import (  # noqa: E402
+        evaluate_gate,
+        evaluate_generation_gate,
+        format_gate_table,
+        load_baseline,
+    )
 
     print("\nRunning retrieval regression gate (hermetic BM25 path, deterministic scorer)")
     report = run_retrieval_report(golden, rerank=rerank)
     write_report(report, "retrieval")
     _print_report(report)
 
-    result = evaluate_gate(report, baseline=load_baseline())
-    print("\nGate results (per-slice + overall vs baseline and documented floors):")
-    print(format_gate_table(result))
+    retrieval_result = evaluate_gate(report, baseline=load_baseline())
+    print("\nRetrieval gate (per-slice + overall vs baseline and documented floors):")
+    print(format_gate_table(retrieval_result))
 
-    if not result.passed:
+    print("\nRunning generation faithfulness gate (recorded outputs, deterministic scorer)")
+    gen_result = evaluate_generation_gate(golden)
+    print("\nGeneration gate (per-slice vs documented floors):")
+    print(format_gate_table(gen_result))
+
+    n_fail = len(retrieval_result.failures) + len(gen_result.failures)
+    if not (retrieval_result.passed and gen_result.passed):
         print(
-            f"\nEVAL REGRESSION GATE FAILED — {len(result.failures)} metric breach(es). "
-            "See table above.",
+            f"\nEVAL REGRESSION GATE FAILED — {n_fail} metric breach(es). See tables above.",
             file=sys.stderr,
         )
         sys.exit(1)
-    print("\nEVAL REGRESSION GATE PASSED — retrieval within tolerance and above floors.")
+    print(
+        "\nEVAL REGRESSION GATE PASSED — retrieval within tolerance/floors and "
+        "generation above floors."
+    )
     sys.exit(0)
 
 
-def _update_baseline(golden: GoldenSet, rerank: bool = False) -> None:
+def _update_baseline(golden: GoldenSet, golden_path: Path, rerank: bool = False) -> None:
     """Re-capture the hermetic retrieval baseline, preserving tolerance/comments."""
     from gate import DEFAULT_BASELINE_PATH  # noqa: E402
 
@@ -469,7 +463,7 @@ def _update_baseline(golden: GoldenSet, rerank: bool = False) -> None:
     _print_report(report)
 
     existing = json.loads(DEFAULT_BASELINE_PATH.read_text(encoding="utf-8"))
-    existing["golden_set"] = golden.source_document and "seed_v0.2.json"
+    existing["golden_set"] = golden_path.name
     existing["golden_set_version"] = golden.version
     existing["overall"] = {
         "precision_at_k": report.retrieval.precision_at_k,
@@ -565,7 +559,7 @@ def main() -> None:
     # Hermetic: force the retrieval pipeline + deterministic scorer, run once,
     # compare to baseline + floors, and exit non-zero on breach.
     if args.update_baseline:
-        _update_baseline(golden, rerank=rerank)
+        _update_baseline(golden, args.golden, rerank=rerank)
         return
 
     if args.gate:

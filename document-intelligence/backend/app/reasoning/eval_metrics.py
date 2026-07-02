@@ -123,6 +123,17 @@ _STOPWORDS = frozenset(
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:[.,][0-9]+)?%?", re.IGNORECASE)
 
+# A numeric literal: an integer/decimal optionally followed by % (e.g. "54",
+# "63.75", "23.75%", "1,024"). Used to harden faithfulness: every number the
+# answer asserts must be supported by the evidence, or faithfulness is penalised
+# — a bag-of-tokens overlap alone lets a wrong-relationship number ("15.5%" vs a
+# supported "13.75%") score deceptively high.
+#
+# The negative look-around excludes numbers embedded in identifiers / model names
+# (e.g. the "2" in "finance-2", the "3" in "text-embedding-3-small") — those are
+# NOT numeric CLAIMS and must not be treated as facts to reconcile.
+_NUMERIC_RE = re.compile(r"(?<![A-Za-z0-9\-])\d[\d,]*(?:\.\d+)?%?(?![A-Za-z0-9\-])")
+
 
 def _tokens(text: str | None) -> list[str]:
     """Lowercase content tokens; keeps numbers/percentages intact (e.g. ``54%``)."""
@@ -134,6 +145,51 @@ def _tokens(text: str | None) -> list[str]:
 
 def _token_set(text: str | None) -> set[str]:
     return set(_tokens(text))
+
+
+def _numbers(text: str | None) -> set[str]:
+    """Normalised numeric literals in ``text`` (e.g. ``{"54", "63.75", "40%"}``).
+
+    Thousands separators are stripped so ``1,024`` matches ``1024``. The trailing
+    ``%`` is preserved because "40" and "40%" are different financial claims.
+    """
+    if not text:
+        return set()
+    out: set[str] = set()
+    for m in _NUMERIC_RE.findall(text):
+        pct = m.endswith("%")
+        core = m[:-1] if pct else m
+        core = core.replace(",", "").rstrip(".")
+        if not core or core == ".":
+            continue
+        out.add(core + ("%" if pct else ""))
+    return out
+
+
+def _numeric_fidelity(answer: str | None, support_text: str) -> float | None:
+    """Fraction of the answer's numeric literals that are supported by the evidence.
+
+    Returns ``None`` when the answer makes no numeric claim (nothing to check).
+    A number is "supported" if it appears in the evidence either with or without a
+    trailing ``%`` — so ``40`` in the answer is satisfied by ``40 %`` in the text,
+    but a fabricated / wrong number (present nowhere in the evidence) is not. This
+    is the numeric-fidelity guard that a plain token-overlap faithfulness misses.
+    """
+    ans_nums = _numbers(answer)
+    if not ans_nums:
+        return None
+    sup_nums = _numbers(support_text)
+    if not sup_nums:
+        return 0.0
+
+    def _supported(n: str) -> bool:
+        if n in sup_nums:
+            return True
+        # Match across the %-boundary: "40" ~ "40%" and vice versa.
+        bare = n[:-1] if n.endswith("%") else n
+        return bare in sup_nums or (bare + "%") in sup_nums
+
+    return sum(1 for n in ans_nums if _supported(n)) / len(ans_nums)
 
 
 def _overlap_f1(pred: str | None, ref: str | None) -> float:
@@ -258,7 +314,20 @@ class DeterministicScorer(MetricScorer):
         support = _support_tokens(item, retrieved_context)
         answer_toks = _token_set(answer)
 
-        faithfulness = len(answer_toks & support) / len(answer_toks) if answer_toks else 0.0
+        token_faith = len(answer_toks & support) / len(answer_toks) if answer_toks else 0.0
+
+        # Numeric hardening: for answers that assert numbers, a plain token-overlap
+        # faithfulness lets a WRONG number score high (it shares every other word
+        # with the evidence). Gate faithfulness on numeric fidelity — the fraction
+        # of the answer's numeric literals actually present in the evidence — so a
+        # fabricated / wrong-relationship figure sharply lowers faithfulness.
+        support_text = (
+            " ".join(retrieved_context)
+            if retrieved_context
+            else " ".join(s.excerpt or "" for s in item.source_spans)
+        )
+        num_fidelity = _numeric_fidelity(answer, support_text)
+        faithfulness = token_faith if num_fidelity is None else min(token_faith, num_fidelity)
         relevance = _overlap_f1(answer, item.expected_answer)
         citation_coverage = 1.0 if result.cited_spans else 0.0
         citation_correctness = self._citation_correctness(item, result)
