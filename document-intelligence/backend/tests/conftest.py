@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 # Set defaults at import time (conftest is imported before test modules). We use
 # setdefault so a developer's real keys, if present, are left untouched.
 _DUMMY_KEYS = {
@@ -34,3 +36,18 @@ try:  # pragma: no cover - defensive, import must succeed
     get_settings.cache_clear()
 except Exception:  # pragma: no cover
     pass
+
+
+@pytest.fixture(autouse=True)
+def _reset_process_cache() -> None:
+    """Reset the process-wide artifact cache before every test (Milestone 7.2).
+
+    ``retrieve()`` / embedding / parse / summary paths route through a module
+    singleton cache (:func:`app.core.cache.get_cache`). Without a reset, a cached
+    result from one test (e.g. query ``q`` on ``doc_version=v1``) would be served
+    to another test using the same key but a different fixture — a false hit. We
+    drop the singleton so each test starts from a cold, hermetic cache.
+    """
+    from app.core.cache import set_cache
+
+    set_cache(None)

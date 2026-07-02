@@ -15,7 +15,10 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from typing import cast
 
+from app.core.cache_integration import cached_summary, content_hash_of
+from app.core.config import get_settings
 from app.core.llm import complete
 from app.models.chunks import Chunk
 from app.models.document import ParsedDocument
@@ -325,7 +328,33 @@ def build_hierarchical_summaries(
 
     Calls the LLM for each section, then composes upward.
     Returns a HierarchicalSummaryStore with all levels populated.
+
+    Content-addressed caching (Milestone 7.2): the whole store is keyed by
+    (summary model, hash of the source text this summary is derived from) and
+    scoped to ``doc_version`` so it invalidates with the document version. A repeat
+    build on unchanged content is served from cache without any LLM calls. No-op
+    when ``cache_enabled`` is False.
     """
+    cfg = get_settings()
+    content_hash = content_hash_of(doc.doc_version, *(c.text for c in chunks))
+    return cast(
+        HierarchicalSummaryStore,
+        cached_summary(
+            model=cfg.anthropic_model_routine,
+            content_hash=content_hash,
+            scope=doc.doc_version,
+            compute=lambda: _build_hierarchical_summaries_uncached(doc, tree, chunks),
+            settings=cfg,
+        ),
+    )
+
+
+def _build_hierarchical_summaries_uncached(
+    doc: ParsedDocument,
+    tree: DocumentTree,
+    chunks: list[Chunk],
+) -> HierarchicalSummaryStore:
+    """The uncached section→chapter→document summary build (LLM-backed)."""
     store = HierarchicalSummaryStore(doc_version=doc.doc_version)
     section_summaries: dict[str, Summary] = {}
     chapter_summaries: list[Summary] = []

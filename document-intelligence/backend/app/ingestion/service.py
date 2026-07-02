@@ -13,10 +13,13 @@ parser once that adapter lands, with no change to callers.
 from __future__ import annotations
 
 import hashlib
+from typing import cast
 
+from app.core.cache_integration import cached_parse, invalidate_doc_version
 from app.core.logging import get_logger
 from app.ingestion.parser import Parser, get_parser
 from app.ingestion.store import DocumentStore, StoredDocument
+from app.models.document import ParsedDocument
 
 log = get_logger(__name__)
 
@@ -74,8 +77,26 @@ def ingest_document(
         log.info("ingest_idempotent_hit", doc_version=doc_version, filename=filename)
         return doc_version, existing
 
+    # A newly-registered version must never serve retrieval results computed
+    # against a prior index for the same version token (there should be none, but
+    # this guarantees a new version starts with a clean retrieval cache scope).
+    invalidate_doc_version(doc_version)
+
     chosen = parser or get_parser(filename, raw)
-    parsed = chosen.parse(raw, doc_id=doc_id, doc_version=doc_version, filename=filename)
+    # Content-addressed parse cache (Milestone 7.2): keyed by (parser, content
+    # hash). Identical bytes + same parser reuse the parsed artifact without a
+    # re-parse (belt-and-braces alongside the store-level idempotency, and the
+    # reuse path when a store miss coincides with a warm cache).
+    parsed = cast(
+        ParsedDocument,
+        cached_parse(
+            raw,
+            parser_name=chosen.name,
+            compute=lambda: chosen.parse(
+                raw, doc_id=doc_id, doc_version=doc_version, filename=filename
+            ),
+        ),
+    )
 
     stored = StoredDocument(
         doc_id=doc_id,

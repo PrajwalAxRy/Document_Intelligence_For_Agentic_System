@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from qdrant_client import QdrantClient
 
+from app.core.cache_integration import cached_retrieve
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
 from app.indexing.bm25 import BM25Index
@@ -73,6 +74,54 @@ def retrieve(
     assert_hyde_off(cfg)
 
     use_rerank = cfg.reranker_enabled if rerank is None else rerank
+
+    # Retrieval-result cache (Milestone 7.2): keyed by
+    # (doc_version, normalized query, top_k, rerank, expand). Scope = doc_version
+    # so invalidate_doc_version(v) drops exactly this version's cached results and
+    # a new version never serves stale hits. No-op when cache_enabled is False.
+    def _compute() -> list[SearchResult]:
+        return _retrieve_uncached(
+            query,
+            doc_version,
+            chunk_map=chunk_map,
+            bm25_index=bm25_index,
+            top_k=top_k,
+            use_rerank=use_rerank,
+            expand=expand,
+            tree=tree,
+            cfg=cfg,
+            qdrant_client=qdrant_client,
+            reranker=reranker,
+        )
+
+    result = cached_retrieve(
+        query,
+        doc_version,
+        top_k=top_k,
+        rerank=use_rerank,
+        expand=expand,
+        compute=_compute,
+        settings=cfg,
+    )
+    # cached_retrieve returns object; the compute path is fully typed above.
+    return result  # type: ignore[return-value]
+
+
+def _retrieve_uncached(
+    query: str,
+    doc_version: str,
+    *,
+    chunk_map: dict[str, Chunk],
+    bm25_index: BM25Index,
+    top_k: int,
+    use_rerank: bool,
+    expand: bool,
+    tree: DocumentTree | None,
+    cfg: Settings,
+    qdrant_client: QdrantClient | None,
+    reranker: Reranker | None,
+) -> list[SearchResult]:
+    """The uncached hybrid retrieval body (dense+BM25 → RRF → rerank → expand)."""
     candidates = top_k * _CANDIDATE_MULTIPLIER
 
     # ── 1. Dense search ────────────────────────────────────────────────────────

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import time
 
+from app.core.cache_integration import cached_embed
+from app.core.config import Settings, get_settings
 from app.core.llm import Embedding, embed
 from app.core.logging import get_logger
 from app.models.chunks import Chunk
@@ -34,16 +36,32 @@ def embed_texts(
     *,
     batch_size: int = _DEFAULT_BATCH,
     model: str | None = None,
+    settings: Settings | None = None,
 ) -> list[Embedding]:
-    """Embed a list of raw strings in batches with retry logic."""
-    all_embeddings: list[Embedding] = []
+    """Embed a list of raw strings in batches with retry logic.
 
-    for batch_start in range(0, len(texts), batch_size):
-        batch = texts[batch_start : batch_start + batch_size]
-        batch_embeddings = _embed_with_retry(batch, model=model)
-        all_embeddings.extend(batch_embeddings)
+    Content-addressed caching (Milestone 7.2) is applied per text: already-embedded
+    strings are served from cache and only genuinely new texts are sent to the
+    (batched, retry-guarded) embedding call. A no-op passthrough when
+    ``cache_enabled`` is False.
+    """
+    cfg = settings or get_settings()
+    effective_model = model or cfg.openai_embedding_model
 
-    return all_embeddings
+    def _compute(missing: list[str]) -> list[Embedding]:
+        # Only the cache misses reach the provider; still batched + retried.
+        out: list[Embedding] = []
+        for batch_start in range(0, len(missing), batch_size):
+            batch = missing[batch_start : batch_start + batch_size]
+            out.extend(_embed_with_retry(batch, model=model))
+        return out
+
+    return cached_embed(
+        texts,
+        model=effective_model,
+        compute=_compute,
+        settings=cfg,
+    )
 
 
 def _embed_with_retry(texts: list[str], *, model: str | None) -> list[Embedding]:

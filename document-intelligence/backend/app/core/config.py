@@ -93,6 +93,21 @@ class Settings(BaseSettings):
     # gathered evidence or abstains) rather than looping forever.
     agent_max_tool_calls: int = 12
 
+    # --- Caching (Milestone 7.2) ---
+    # Content-addressed caches for expensive artifacts: parses, embeddings,
+    # summaries, and repeated retrievals. Keys are deterministic hashes of the
+    # semantically-relevant inputs so identical inputs always resolve to the same
+    # entry. Off => every call recomputes (no cache side effects), which is the
+    # reference path for correctness comparisons.
+    cache_enabled: bool = True
+    # Backend for the process-wide cache: "memory" (in-process dict, cleared on
+    # restart) or "disk" (content-addressed files under ``cache_dir``, survive
+    # restarts and share across processes). Redis is a documented future backend
+    # (add a RedisCache satisfying the Cache protocol) — not built here.
+    cache_backend: str = "memory"  # memory | disk
+    # Directory for the disk backend. Ignored when cache_backend="memory".
+    cache_dir: str = ".cache/rhp"
+
     # --- Feature flags ---
     hyde_enabled: bool = False  # off by default — fabricates numbers on financial docs
 
