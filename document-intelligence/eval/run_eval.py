@@ -7,6 +7,7 @@ Usage:
     python eval/run_eval.py --pipeline retrieval --rerank on
     python eval/run_eval.py --pipeline agent
     python eval/run_eval.py --full
+    python eval/run_eval.py --pipeline retrieval --gate   # CI regression gate (exits non-zero on breach)
 """
 
 from __future__ import annotations
@@ -36,8 +37,10 @@ if not _in_venv():
         result = subprocess.run([str(venv_py), __file__] + sys.argv[1:])
         sys.exit(result.returncode)
 
-# Make backend importable from repo root
+# Make backend importable from repo root, and the eval/ dir importable (for the
+# sibling `gate` module) regardless of the invoking cwd.
 sys.path.insert(0, str(_BACKEND))
+sys.path.insert(0, str(Path(__file__).parent))
 
 from app.models.eval import (  # noqa: E402  (import after sys.path bootstrap, by design)
     EvalReport,
@@ -414,6 +417,78 @@ def write_report(report: EvalReport, pipeline_name: str) -> Path:
     return out
 
 
+# ── Regression gate (Milestone 6.3) ────────────────────────────────────────────
+
+
+def run_retrieval_report(
+    golden: GoldenSet,
+    rerank: bool = False,
+    pipeline_fn: object | None = None,
+) -> EvalReport:
+    """Run the hermetic retrieval pipeline over ``golden`` and return the report.
+
+    Always uses the deterministic scorer (no LLM). ``pipeline_fn`` may be injected
+    (e.g. a deliberately degraded retriever) for the seeded-regression test; when
+    omitted the standard BM25-degrade retrieval pipeline is built.
+    """
+    fn = pipeline_fn if pipeline_fn is not None else _make_retrieval_pipeline(rerank=rerank)
+    return run_pipeline(golden, "retrieval", fn, rerank=rerank, scorer_name="deterministic")
+
+
+def _run_gate(golden: GoldenSet, rerank: bool = False) -> None:
+    """Run the hermetic retrieval gate and ``sys.exit`` with 0 (pass) or 1 (fail)."""
+    from gate import evaluate_gate, format_gate_table, load_baseline  # noqa: E402
+
+    print("\nRunning retrieval regression gate (hermetic BM25 path, deterministic scorer)")
+    report = run_retrieval_report(golden, rerank=rerank)
+    write_report(report, "retrieval")
+    _print_report(report)
+
+    result = evaluate_gate(report, baseline=load_baseline())
+    print("\nGate results (per-slice + overall vs baseline and documented floors):")
+    print(format_gate_table(result))
+
+    if not result.passed:
+        print(
+            f"\nEVAL REGRESSION GATE FAILED — {len(result.failures)} metric breach(es). "
+            "See table above.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    print("\nEVAL REGRESSION GATE PASSED — retrieval within tolerance and above floors.")
+    sys.exit(0)
+
+
+def _update_baseline(golden: GoldenSet, rerank: bool = False) -> None:
+    """Re-capture the hermetic retrieval baseline, preserving tolerance/comments."""
+    from gate import DEFAULT_BASELINE_PATH  # noqa: E402
+
+    report = run_retrieval_report(golden, rerank=rerank)
+    _print_report(report)
+
+    existing = json.loads(DEFAULT_BASELINE_PATH.read_text(encoding="utf-8"))
+    existing["golden_set"] = golden.source_document and "seed_v0.2.json"
+    existing["golden_set_version"] = golden.version
+    existing["overall"] = {
+        "precision_at_k": report.retrieval.precision_at_k,
+        "recall_at_k": report.retrieval.recall_at_k,
+        "mrr_at_k": report.retrieval.mrr_at_k,
+    }
+    slices: dict[str, object] = {}
+    for s in report.slices:
+        if s.category == QuestionCategory.not_in_doc:
+            continue
+        slices[s.category.value] = {
+            "count": s.count,
+            "precision_at_k": s.retrieval.precision_at_k,
+            "recall_at_k": s.retrieval.recall_at_k,
+            "mrr_at_k": s.retrieval.mrr_at_k,
+        }
+    existing["slices"] = slices
+    DEFAULT_BASELINE_PATH.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+    print(f"\nBaseline updated: {DEFAULT_BASELINE_PATH}")
+
+
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 
@@ -443,6 +518,25 @@ def main() -> None:
         help="Path to golden set JSON file (defaults to the current v0.2 set)",
     )
     parser.add_argument(
+        "--gate",
+        action="store_true",
+        help=(
+            "Run the hermetic retrieval eval and check per-slice + overall metrics "
+            "against the committed baseline (within tolerance) AND the documented "
+            "floor thresholds. Prints a pass/fail table and EXITS NON-ZERO on breach. "
+            "Forces --pipeline retrieval + --scorer deterministic (fully hermetic)."
+        ),
+    )
+    parser.add_argument(
+        "--update-baseline",
+        action="store_true",
+        help=(
+            "Re-capture the hermetic retrieval baseline from the current run and "
+            "overwrite eval/baselines/retrieval_baseline.json (keeps its tolerance/"
+            "comments). Use only after an intentional, reviewed quality change."
+        ),
+    )
+    parser.add_argument(
         "--scorer",
         choices=["deterministic", "ragas"],
         default="deterministic",
@@ -464,6 +558,17 @@ def main() -> None:
     # Register the retrieval pipeline (bound to the current rerank flag) + agent.
     PIPELINES["retrieval"] = _make_retrieval_pipeline(rerank=rerank)
     PIPELINES["agent"] = _make_agent_pipeline()
+
+    # ── Regression-gate mode (M6.3) ──────────────────────────────────────────
+    # Hermetic: force the retrieval pipeline + deterministic scorer, run once,
+    # compare to baseline + floors, and exit non-zero on breach.
+    if args.update_baseline:
+        _update_baseline(golden, rerank=rerank)
+        return
+
+    if args.gate:
+        _run_gate(golden, rerank=rerank)
+        return  # unreachable (SystemExit raised inside _run_gate)
 
     pipelines_to_run: list[str] = ["dummy", "retrieval", "agent"] if args.full else [args.pipeline]
 

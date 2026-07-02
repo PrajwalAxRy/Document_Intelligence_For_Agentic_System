@@ -70,3 +70,45 @@ harness-completes-end-to-end and retrieval-thresholds checks apply. The
 generation gate is enforced in the nightly/offline job (M6.3) where a live key is
 available, or against recorded fixtures. This keeps the PR gate fast and green
 while still protecting generation quality out of band.
+
+## The regression gate (Milestone 6.3)
+
+The retrieval thresholds above are enforced automatically by the **regression
+gate** on every push/PR:
+
+```bash
+python eval/run_eval.py --pipeline retrieval --gate
+```
+
+This runs the hermetic BM25-degrade retrieval eval over golden v0.2 with the
+deterministic scorer, then compares each per-slice + overall retrieval metric
+against **two** references and **exits non-zero** if either is breached:
+
+1. **Committed baseline** — `eval/baselines/retrieval_baseline.json` captures the
+   current hermetic numbers. A metric may not drop more than `tolerance` (default
+   `0.05`) below its baseline value, catching silent drift even while still above
+   the floor.
+2. **Documented floors** — the per-slice recall@5 / precision@5 / MRR@5 minimums
+   in the "Retrieval" table above (mirrored in `gate.RETRIEVAL_FLOORS`).
+
+`not_in_doc` has no gold spans, so its retrieval metrics are null and not gated.
+The gate logic lives in `eval/gate.py` and is shared verbatim by both the CLI
+(`--gate`) and the pytest test (`pytest -k regression`,
+`backend/tests/test_eval_regression.py`), so they can never diverge. The pytest
+suite additionally includes a **seeded-regression proof**: a deliberately
+degraded retriever is run through the same gate and the test asserts the gate
+FAILS — proving the gate actually bites.
+
+The CI workflow (`.github/workflows/ci.yml`, `lint-and-test` job) invokes the
+gate as an `Eval regression gate` step after the test step; a breach fails the
+build. Because it is BM25-only and index-cached, the step runs in well under a
+minute.
+
+To move the baseline after an **intentional, reviewed** quality change:
+
+```bash
+python eval/run_eval.py --pipeline retrieval --update-baseline
+```
+
+This re-captures the numbers while preserving the tolerance and comments; commit
+the diff so the change is auditable.

@@ -1,0 +1,48 @@
+{
+  "_comment": [
+    "Committed HERMETIC retrieval baseline for the CI regression gate (Milestone 6.3).",
+    "Captured by running `python eval/run_eval.py --pipeline retrieval` with NO API keys",
+    "and NO Qdrant, so dense search fails and retrieval degrades to the BM25-only path",
+    "(this is exactly the environment CI runs in). Metrics use the deterministic scorer",
+    "over golden set seed_v0.2 (36 items). Regenerate with:",
+    "  python eval/run_eval.py --pipeline retrieval --update-baseline",
+    "The gate (`--gate`) asserts current per-slice + overall retrieval metrics are within",
+    "`tolerance` below these numbers AND at/above the documented floors in",
+    "docs/eval_thresholds.md. Floor thresholds are the hard minimum; the baseline guards",
+    "against silent drift even while still above the floor.",
+    "not_in_doc has no gold spans, so its retrieval metrics are null and not gated."
+  ],
+  "golden_set": "seed_v0.2.json",
+  "golden_set_version": "0.2",
+  "pipeline": "retrieval",
+  "scorer": "deterministic",
+  "environment": "hermetic (no OPENAI/Qdrant; BM25-only degrade path)",
+  "captured_at": "2026-07-02",
+  "tolerance": 0.05,
+  "k": 5,
+  "overall": {
+    "precision_at_k": 0.2,
+    "recall_at_k": 1.0,
+    "mrr_at_k": 1.0
+  },
+  "slices": {
+    "factual": {
+      "count": 9,
+      "precision_at_k": 0.2,
+      "recall_at_k": 1.0,
+      "mrr_at_k": 1.0
+    },
+    "table": {
+      "count": 13,
+      "precision_at_k": 0.2,
+      "recall_at_k": 1.0,
+      "mrr_at_k": 1.0
+    },
+    "synthesis": {
+      "count": 8,
+      "precision_at_k": 0.2,
+      "recall_at_k": 1.0,
+      "mrr_at_k": 1.0
+    }
+  }
+}
