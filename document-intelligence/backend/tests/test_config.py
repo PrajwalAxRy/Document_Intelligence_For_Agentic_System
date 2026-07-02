@@ -50,3 +50,13 @@ def test_hyde_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_reranker_can_be_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     s = _settings(monkeypatch, RERANKER_ENABLED="false")
     assert s.reranker_enabled is False
+
+
+def test_judge_panel_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    s = _settings(monkeypatch)
+    # >=3-member panel, config-driven and swappable (M6.2).
+    assert len(s.judge_panel_models) >= 3
+    assert s.judge_inline_model  # single inline judge model set
+    assert s.judge_panel_enabled is True
+    # HyDE invariant must remain intact alongside the new judge config.
+    assert s.hyde_enabled is False

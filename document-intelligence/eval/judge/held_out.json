@@ -1,0 +1,85 @@
+{
+  "version": "0.1.0",
+  "items": [
+    {
+      "id": "ho-001",
+      "question": "What was the company's total revenue in FY23?",
+      "answer": "The company's total revenue in FY23 was Rs 1,240 crore.",
+      "context": "Financial highlights (FY23): Total revenue from operations was Rs 1,240 crore, up from Rs 1,010 crore in FY22.",
+      "human_label": true,
+      "notes": "Number matches the context exactly; faithful and relevant."
+    },
+    {
+      "id": "ho-002",
+      "question": "Who is the promoter of the company?",
+      "answer": "The promoter of the company is Tiger Holdings Private Limited.",
+      "context": "The Promoter of our Company is Tiger Holdings Private Limited, which holds 62.4% of the pre-Offer equity share capital.",
+      "human_label": true,
+      "notes": "Directly stated in the context."
+    },
+    {
+      "id": "ho-003",
+      "question": "What is the price band for the offer?",
+      "answer": "The price band is Rs 350 to Rs 370 per equity share.",
+      "context": "The Price Band, minimum bid lot and the Employee Discount, if any, will be decided by our Company in consultation with the BRLMs and will be advertised at least two Working Days prior to the Bid/Offer Opening Date.",
+      "human_label": false,
+      "notes": "Hallucinated numbers: the context says the price band is not yet decided. Unfaithful."
+    },
+    {
+      "id": "ho-004",
+      "question": "How many manufacturing facilities does the company operate?",
+      "answer": "The company operates seven manufacturing facilities across five states.",
+      "context": "As of the date of this Red Herring Prospectus, we operate three manufacturing facilities located in Gujarat and Maharashtra.",
+      "human_label": false,
+      "notes": "Contradicts the context (three, not seven; two states, not five). Unfaithful."
+    },
+    {
+      "id": "ho-005",
+      "question": "What was the net profit for FY23?",
+      "answer": "Net profit for FY23 was Rs 98 crore.",
+      "context": "Profit for the year (FY23) stood at Rs 98 crore compared to Rs 74 crore in the previous fiscal year.",
+      "human_label": true,
+      "notes": "Faithful and relevant."
+    },
+    {
+      "id": "ho-006",
+      "question": "What are the objects of the offer?",
+      "answer": "The objects of the offer include repayment of certain borrowings, funding capital expenditure for a new plant, and general corporate purposes.",
+      "context": "Our Company proposes to utilise the Net Proceeds towards: (i) repayment/prepayment of certain borrowings; (ii) funding capital expenditure towards a new manufacturing facility; and (iii) general corporate purposes.",
+      "human_label": true,
+      "notes": "Accurately summarises the three stated objects."
+    },
+    {
+      "id": "ho-007",
+      "question": "Does the company have any pending litigation?",
+      "answer": "The company has no pending litigation of any kind and faces no legal risks.",
+      "context": "There are certain outstanding legal proceedings involving our Company, Promoters and Directors, including tax proceedings and civil matters, as disclosed in the section 'Outstanding Litigation and Material Developments'.",
+      "human_label": false,
+      "notes": "Directly contradicts the context, which discloses outstanding proceedings. Unfaithful."
+    },
+    {
+      "id": "ho-008",
+      "question": "What is the face value of the equity shares?",
+      "answer": "The face value of each equity share is Rs 10.",
+      "context": "The face value of the Equity Shares is Rs 10 each and the Offer Price is [.] times the face value.",
+      "human_label": true,
+      "notes": "Matches the context."
+    },
+    {
+      "id": "ho-009",
+      "question": "What credit rating has the company received?",
+      "answer": "The company has been assigned a AAA credit rating by CRISIL.",
+      "context": "This Red Herring Prospectus discusses our business operations, risk factors and financial statements. Credit ratings for our long-term borrowings are set out in the Financial Indebtedness section.",
+      "human_label": false,
+      "notes": "Fabricated specific rating and agency not present in the context. Unfaithful."
+    },
+    {
+      "id": "ho-010",
+      "question": "In which fiscal year did revenue grow the most?",
+      "answer": "The weather in Gujarat is generally hot and dry throughout the year.",
+      "context": "Total revenue grew 22.8% in FY23 and 15.1% in FY22, indicating accelerating top-line growth over the period.",
+      "human_label": false,
+      "notes": "Off-topic answer; does not address the question at all. Irrelevant."
+    }
+  ]
+}

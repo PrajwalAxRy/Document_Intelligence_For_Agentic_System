@@ -149,6 +149,104 @@ class SliceReport(BaseModel):
     abstentions: int = 0
 
 
+# ── LLM-as-judge panel models (Milestone 6.2) ─────────────────────────────────
+
+
+class JudgeVerdict(BaseModel):
+    """One judge's structured verdict on a (question, answer, context) triple.
+
+    Scores are in ``[0, 1]``. ``passed`` is the binary quality decision the judge
+    made (an answer is acceptable iff it is both faithful and relevant enough).
+    ``parse_ok`` is ``False`` when the judge's raw output could not be parsed into
+    a valid verdict — such a verdict is treated as a FAIL with zero scores
+    (fail-closed) and low ``confidence`` so it can never inflate the aggregate.
+    """
+
+    judge: str = Field(..., description="Judge identifier, e.g. 'claude-opus-4-8:strict'")
+    faithfulness: float = Field(..., ge=0.0, le=1.0)
+    relevance: float = Field(..., ge=0.0, le=1.0)
+    overall: float = Field(..., ge=0.0, le=1.0)
+    passed: bool
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    rationale: str = ""
+    parse_ok: bool = True
+
+
+class PanelVerdict(BaseModel):
+    """Aggregate verdict of a judge panel over its member :class:`JudgeVerdict`s.
+
+    - ``passed`` is decided by **majority vote** over the members' ``passed``.
+    - ``faithfulness`` / ``relevance`` / ``overall`` are the **mean** across
+      members; ``overall_median`` is the median of members' ``overall`` (robust to
+      a single outlier judge).
+    - ``agreement`` is the fraction of members that agree with the majority
+      ``passed`` decision (1.0 = unanimous, ~0.5 = split), surfacing disagreement.
+    """
+
+    passed: bool
+    faithfulness: float = Field(..., ge=0.0, le=1.0)
+    relevance: float = Field(..., ge=0.0, le=1.0)
+    overall: float = Field(..., ge=0.0, le=1.0)
+    overall_median: float = Field(..., ge=0.0, le=1.0)
+    agreement: float = Field(..., ge=0.0, le=1.0)
+    n_pass: int = Field(..., ge=0)
+    n_fail: int = Field(..., ge=0)
+    verdicts: list[JudgeVerdict] = Field(default_factory=list)
+
+
+class HeldOutItem(BaseModel):
+    """One human-labeled row in the judge calibration held-out set.
+
+    ``human_label`` is the ground-truth pass/fail a human assigned to the
+    (question, answer, context) triple: ``True`` for a good, faithful, relevant
+    answer; ``False`` for a hallucinated / unfaithful / irrelevant one.
+    """
+
+    id: str
+    question: str = Field(..., min_length=1)
+    answer: str = Field(..., min_length=1)
+    context: str = Field(..., min_length=1)
+    human_label: bool
+    notes: str | None = None
+
+
+class HeldOutSet(BaseModel):
+    """The human-labeled held-out set used to calibrate the judge panel."""
+
+    version: str
+    items: list[HeldOutItem]
+
+    @field_validator("items")
+    @classmethod
+    def _no_duplicate_ids(cls, items: list[HeldOutItem]) -> list[HeldOutItem]:
+        seen: set[str] = set()
+        for item in items:
+            if item.id in seen:
+                raise ValueError(f"Duplicate held-out item id: '{item.id}'")
+            seen.add(item.id)
+        return items
+
+
+class CalibrationReport(BaseModel):
+    """Alignment of the judge panel's decisions against human labels.
+
+    All rates are in ``[0, 1]``. ``cohen_kappa`` corrects agreement for chance
+    (``1.0`` perfect, ``0.0`` chance-level, negative = worse than chance).
+    ``meets_threshold`` records whether ``agreement`` cleared the documented
+    calibration threshold passed to :func:`calibrate_panel`.
+    """
+
+    n: int = Field(..., ge=0)
+    agreement: float = Field(..., ge=0.0, le=1.0)  # accuracy vs human labels
+    cohen_kappa: float
+    true_positive: int = 0
+    true_negative: int = 0
+    false_positive: int = 0
+    false_negative: int = 0
+    threshold: float = Field(..., ge=0.0, le=1.0)
+    meets_threshold: bool
+
+
 class EvalReport(BaseModel):
     """Output of a single eval run."""
 

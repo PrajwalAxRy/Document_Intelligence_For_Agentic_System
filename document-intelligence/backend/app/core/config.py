@@ -65,6 +65,28 @@ class Settings(BaseSettings):
     web_search_enabled: bool = False
     web_search_provider: str = "null"  # swappable; "null" returns no results
 
+    # --- LLM-as-judge panel (Milestone 6.2) ---
+    # A judge PANEL of >=3 members reduces single-judge self-preference bias
+    # (FACTS Grounding, arXiv:2501.03200). Since only Anthropic keys exist, panel
+    # diversity comes from distinct model / temperature / prompt-variant configs
+    # rather than distinct vendors. Each entry is "model[:variant]" where variant
+    # is one of the prompt variants in app.reasoning.judge.PROMPT_VARIANTS; an
+    # optional trailing "@<temp>" overrides the judge temperature for that member,
+    # e.g. "claude-opus-4-8:strict@0.0". The list is config-driven and swappable.
+    judge_panel_models: list[str] = Field(
+        default_factory=lambda: [
+            "claude-opus-4-8:strict",
+            "claude-opus-4-8:balanced@0.3",
+            "claude-sonnet-4-6:strict",
+        ]
+    )
+    # Cheap inline single-judge check uses the routine (Sonnet) model by default.
+    judge_inline_model: str = "claude-sonnet-4-6:balanced"
+    # Master toggle for panel judging. Off => callers must fall back to the
+    # deterministic scorer / single inline judge. Default on: the panel is the
+    # calibrated, high-stakes path.
+    judge_panel_enabled: bool = True
+
     # --- Agent orchestrator ---
     # Hard cap on total tool calls per question — the loop guard against runaway
     # tool use. On exceeding the budget the agent stops gracefully (answers from
