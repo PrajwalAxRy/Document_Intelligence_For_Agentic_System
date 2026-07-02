@@ -126,6 +126,52 @@ class ChatResponse(BaseModel):
     budget_exceeded: bool = False
 
 
+# ── Sessions (multi-turn chat, Milestone 5.2) ───────────────────────────────────
+
+
+class CreateSessionRequest(BaseModel):
+    """Open a new chat session bound to one document version.
+
+    The session is scoped to ``doc_version`` for its entire life: every turn is
+    answered against this version, and its history never leaks into a session
+    bound to another version.
+    """
+
+    doc_version: str = Field(description="Version this session is bound to (hard scope).")
+
+
+class SessionResponse(BaseModel):
+    """A conversation session's metadata."""
+
+    conversation_id: str
+    doc_version: str
+    turn_count: int = 0
+
+
+class SessionMessage(BaseModel):
+    """One persisted turn projected to the wire (role, content, citations)."""
+
+    role: str
+    content: str
+    abstained: bool = False
+    citations: list[ChatCitation] = Field(default_factory=list)
+    source_classes: list[SourceClass] = Field(default_factory=list)
+
+
+class SessionHistoryResponse(BaseModel):
+    """The full ordered turn log for a session."""
+
+    conversation_id: str
+    doc_version: str
+    messages: list[SessionMessage] = Field(default_factory=list)
+
+
+class SessionChatRequest(BaseModel):
+    """A follow-up question within an existing session (scope is the session's)."""
+
+    question: str = Field(min_length=1, description="The analyst's question.")
+
+
 # ── Source resolution ─────────────────────────────────────────────────────────
 
 
@@ -168,6 +214,11 @@ __all__ = [
     "ChatRequest",
     "ChatCitation",
     "ChatResponse",
+    "CreateSessionRequest",
+    "SessionResponse",
+    "SessionMessage",
+    "SessionHistoryResponse",
+    "SessionChatRequest",
     "SourceResponse",
     "ErrorResponse",
 ]

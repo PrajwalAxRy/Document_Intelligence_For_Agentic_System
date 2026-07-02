@@ -16,9 +16,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from functools import lru_cache
 
+from app.conversation.store import ConversationStore, InMemoryConversationStore
 from app.ingestion.store import DocumentStore, InMemoryDocumentStore, StoredDocument
 from app.models.agent import AgentAnswer
 from app.models.chunks import Chunk
+from app.models.conversation import Message
 from app.models.grounding import Citation, SourceClass
 from app.models.summaries import ExecutiveSummary
 
@@ -61,6 +63,22 @@ def get_document_store() -> DocumentStore:
     return _default_store()
 
 
+@lru_cache(maxsize=1)
+def _default_conversation_store() -> InMemoryConversationStore:
+    """Process-wide in-memory conversation store (single instance per app process).
+
+    A Postgres-backed store is the infra-dependent follow-up; swapping it is a
+    single ``dependency_overrides[get_conversation_store]`` change — see
+    :mod:`app.conversation.store`.
+    """
+    return InMemoryConversationStore()
+
+
+def get_conversation_store() -> ConversationStore:
+    """Provide the conversation store. Overridden in tests with a fake."""
+    return _default_conversation_store()
+
+
 # ── Agent runner (kept behind a callable so tests patch/override it) ───────────
 
 AgentRunner = Callable[[str, StoredDocument], AgentAnswer]
@@ -98,6 +116,79 @@ def _default_agent_runner(question: str, stored: StoredDocument) -> AgentAnswer:
 def get_agent_runner() -> AgentRunner:
     """Provide the agent runner. Overridden in tests with a mocked runner."""
     return _default_agent_runner
+
+
+# ── Session (multi-turn) agent runner ──────────────────────────────────────────
+#
+# A session runner additionally receives the prior-turn history so turn N can
+# reference turns 1..N-1. It is a distinct callable from the stateless
+# ``AgentRunner`` so the M5.1 ``/chat`` contract is untouched. Tests override it
+# with a mock to assert the agent was invoked WITH prior history.
+
+SessionAgentRunner = Callable[[str, StoredDocument, list[Message]], AgentAnswer]
+
+_HISTORY_TURN_LIMIT = 12  # cap folded history to bound prompt size
+
+
+def _render_history(history: list[Message]) -> str:
+    """Render prior turns into a compact transcript prefix for the agent.
+
+    Only the most recent turns (up to a cap) are folded in, oldest-first, so the
+    agent can resolve references like "it" / "that number" to earlier turns while
+    the prompt stays bounded. Assistant abstentions are rendered faithfully so the
+    model does not treat an "I don't know" as an answer.
+    """
+    recent = history[-_HISTORY_TURN_LIMIT:]
+    lines: list[str] = []
+    for msg in recent:
+        speaker = "Analyst" if msg.role.value == "user" else "Assistant"
+        lines.append(f"{speaker}: {msg.content.strip()}")
+    return "\n".join(lines)
+
+
+def _default_session_agent_runner(
+    question: str, stored: StoredDocument, history: list[Message]
+) -> AgentAnswer:
+    """Run the Part B agent with prior conversation context folded in.
+
+    Builds the same real :class:`ToolContext` as the stateless runner, then
+    prefixes a compact transcript of prior turns to the current question so the
+    agent can answer follow-ups. Grounding/citation enforcement is unchanged: the
+    answer is still scoped to ``stored.doc_version`` and every surviving claim is
+    cited or dropped. The LLM is reached only through the wrapper, so tests
+    override this runner and never hit a network.
+    """
+    if not history:
+        return _default_agent_runner(question, stored)
+
+    from app.core.config import get_settings
+    from app.reasoning.agent import run_agent
+    from app.reasoning.tools import ToolContext, get_web_search_provider
+    from app.structure.tree import build_tree
+
+    settings = get_settings()
+    tables = {t.table_id: t for t in stored.parsed.all_tables()}
+    tree = build_tree(stored.parsed)
+    ctx = ToolContext(
+        doc_version=stored.doc_version,
+        settings=settings,
+        tree=tree,
+        tables=tables,
+        document=stored.parsed,
+        web_provider=get_web_search_provider(settings),
+    )
+    contextual_question = (
+        "Prior conversation (for reference resolution only; still answer strictly "
+        "from the document):\n"
+        f"{_render_history(history)}\n\n"
+        f"Current question: {question}"
+    )
+    return run_agent(contextual_question, ctx)
+
+
+def get_session_agent_runner() -> SessionAgentRunner:
+    """Provide the session (history-aware) agent runner. Overridden in tests."""
+    return _default_session_agent_runner
 
 
 # ── Summary builder ────────────────────────────────────────────────────────────
@@ -182,10 +273,13 @@ def get_citation_resolver() -> CitationResolver:
 
 __all__ = [
     "AgentRunner",
+    "SessionAgentRunner",
     "SummaryBuilder",
     "CitationResolver",
     "get_document_store",
+    "get_conversation_store",
     "get_agent_runner",
+    "get_session_agent_runner",
     "get_summary_builder",
     "get_citation_resolver",
 ]

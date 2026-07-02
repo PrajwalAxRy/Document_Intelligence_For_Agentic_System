@@ -12,7 +12,7 @@ from __future__ import annotations
 from fastapi import FastAPI
 
 from app.api.errors import register_exception_handlers
-from app.api.routers import chat, documents, sources
+from app.api.routers import chat, documents, sessions, sources
 
 _DESCRIPTION = """\
 Analyst-facing API for the RHP Document Intelligence System.
@@ -20,6 +20,8 @@ Analyst-facing API for the RHP Document Intelligence System.
 - **POST /documents** — ingest a Red Herring Prospectus (upload or path reference).
 - **GET /documents/{doc_id}/summary** — faithful, cited executive summary (Part A).
 - **POST /chat** — grounded, cited Q&A (Part B); abstention is a first-class answer.
+- **POST /sessions** + **/sessions/{id}/chat[/stream]** — multi-turn chat scoped
+  to a document version; streamed (SSE) with a terminal citations payload.
 - **GET /sources/{ref}** — resolve any citation to its page/section/bbox/URL.
 
 Every claim and tool result carries resolvable provenance; web-sourced facts are a
@@ -44,6 +46,7 @@ def create_app() -> FastAPI:
 
     app.include_router(documents.router)
     app.include_router(chat.router)
+    app.include_router(sessions.router)
     app.include_router(sources.router)
 
     return app
