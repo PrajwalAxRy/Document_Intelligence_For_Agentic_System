@@ -1431,3 +1431,136 @@ def test_grounding_typed_membership_gate_wrong_kind_rejected() -> None:
         )
         is False
     )
+
+
+# ── Batch W: qualifier-tolerant label-head attribution (both directions) ────────
+#
+# The numeric-attribution anchor check was ASYMMETRIC: it required EVERY claim label token to
+# appear in the span, so a faithful LLM paraphrase that ADDS subject/hedge/reporting words
+# ("It reported revenue of 120 crore", "The Company's revenue was 120 crore") was wrongly
+# DROPPED — a false abstention. The fix keys the subset checks on the claim's metric-label
+# HEAD (qualifiers/hedges/copula/reporting verbs removed) so extra claim qualifiers are
+# tolerated, while the metric-label nouns and the distinguishing net/gross/before/after/tax
+# modifiers stay anchors — preserving the metric-swap / wrong-year / positional / cross-kind /
+# net-vs-gross / scale teeth. These tests pin BOTH directions so the fix cannot oscillate.
+
+
+@pytest.mark.parametrize(
+    "claim,span",
+    [
+        # qualifier-added / synonym-verb faithful paraphrases (the core regression)
+        ("It reported revenue of 120 crore", "Revenue for the year was 120 crore."),
+        ("The Company's revenue was 120 crore", "Revenue was 120 crore."),
+        ("Total revenue was 120 crore", "Revenue was 120 crore."),
+        ("Consolidated revenue was 120 crore", "Revenue was 120 crore."),
+        ("Revenue was approximately 120 crore", "Revenue was 120 crore."),
+        ("Revenue stood at 120 crore", "Revenue was 120 crore."),
+        ("Revenue reached 120 crore", "Revenue was 120 crore."),
+        # count-verb ⇄ noun and colloquial-subject equivalences
+        ("The company employs 5,000 people", "The company had 5,000 employees."),
+        ("There are 12 subsidiaries", "The company has 12 subsidiaries."),
+        # multi-token label (batch T) restated with a qualifier
+        (
+            "Consolidated property, plant and equipment was 450 crore",
+            "Property, plant and equipment was 450 crore as at March 31, 2023.",
+        ),
+        # abbreviated scale reconciles (crore ≡ Cr) under the qualifier-tolerant head
+        ("Total revenue was 120 Cr", "Revenue was 120 crore."),
+    ],
+)
+def test_grounding_batch_w_faithful_qualified_paraphrase_survives(
+    monkeypatch: pytest.MonkeyPatch, claim: str, span: str
+) -> None:
+    """SURVIVES (batch W): a faithful, judge-approved paraphrase that ADDS qualifier /
+    reporting / hedge / subject words around a terse verbatim figure must NOT be dropped."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", span)]
+    ga = grounding.ground_answer(f"{claim}. [chunk-1]", results)
+    assert ga.abstained is False, claim
+    assert len(ga.claims) == 1, claim
+    assert ga.claims[0].verdict == SupportVerdict.supported, claim
+
+
+@pytest.mark.parametrize(
+    "claim,span",
+    [
+        # metric-swap same-kind (two same-unit figures → multi-candidate → clause gate)
+        ("Profit was 120 crore", "Revenue was 120 crore and profit was 20 crore."),
+        # cross-kind swap (crore onto a % margin)
+        ("EBITDA margin was 120 crore", "Revenue was 120 crore and EBITDA margin was 25%."),
+        # wrong-year: multi-figure
+        (
+            "Revenue was 120 crore in FY23",
+            "Revenue was 120 crore in FY22 and 150 crore in FY23.",
+        ),
+        # wrong-year: single figure via period membership
+        ("Revenue was 120 crore in FY23", "Revenue was 120 crore in FY22."),
+        # positional "respectively" list — wrong figure bound to the label
+        (
+            "Revenue was 20 crore",
+            "Revenue and profit before tax were 120 crore and 20 crore respectively.",
+        ),
+        # count → percentage reframe (unit-kind mismatch)
+        ("Attrition was 12%", "Attrition count was 12 in FY23."),
+        # crore-vs-lakh scale error (100x)
+        (
+            "Property, plant and equipment was 120 crore",
+            "Property, plant and equipment was 120 lakh.",
+        ),
+        # bare-vs-scaled under-specification
+        ("Revenue was 100", "Revenue was 100 crore in FY23."),
+        # net-vs-gross distinction: claim's distinguishing modifier is NOT in the span
+        ("Gross profit was 120 crore", "Net profit was 120 crore."),
+        # fabricated figure absent from the span
+        ("Revenue was 999 crore", "Revenue was 100 crore."),
+    ],
+)
+def test_grounding_batch_w_teeth_still_drop(
+    monkeypatch: pytest.MonkeyPatch, claim: str, span: str
+) -> None:
+    """STILL DROPS (batch W teeth): the qualifier-tolerant head must NOT reopen any of the
+    disambiguation teeth — metric-swap, cross-kind swap, wrong-year, positional list,
+    count→%, scale, bare-vs-scaled, net-vs-gross, and fabricated figures all fail closed."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", span)]
+    ga = grounding.ground_answer(f"{claim}. [chunk-1]", results)
+    assert ga.abstained is True, claim
+    assert not ga.claims, claim
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported, claim
+
+
+def test_grounding_batch_w_net_gross_distinction_preserved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch W explicit: the net/gross/before-tax/after-tax modifiers stay DISTINGUISHING —
+    a faithful "Net profit was 120 crore" against the matching span SURVIVES while the
+    mismatched "Gross profit was 120 crore" against the SAME span DROPS."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "Net profit was 120 crore in FY23.")]
+
+    ok = grounding.ground_answer("Net profit was 120 crore in FY23. [chunk-1]", results)
+    assert ok.abstained is False
+    assert len(ok.claims) == 1
+    assert ok.claims[0].verdict == SupportVerdict.supported
+
+    bad = grounding.ground_answer("Gross profit was 120 crore in FY23. [chunk-1]", results)
+    assert bad.abstained is True
+    assert not bad.claims
+
+
+def test_grounding_batch_w_correct_cross_kind_attribution_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch W companion: the CORRECT cross-kind attributions still survive with an added
+    qualifier — "Total revenue was 120 crore" and "The EBITDA margin was 25%" both bind to
+    their own clause of the mixed-kind span."""
+    _mock_complete(monkeypatch, "YES\n0.9")
+    results = [_result("chunk-1", "Revenue was 120 crore and EBITDA margin was 25%.")]
+
+    rev = grounding.ground_answer("Total revenue was 120 crore. [chunk-1]", results)
+    assert rev.abstained is False
+    assert len(rev.claims) == 1
+
+    margin = grounding.ground_answer("The EBITDA margin was 25%. [chunk-1]", results)
+    assert margin.abstained is False
+    assert len(margin.claims) == 1

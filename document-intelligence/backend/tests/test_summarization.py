@@ -1602,3 +1602,91 @@ def test_summarization_overview_grounded_default_is_false() -> None:
     from app.models.summaries import ExecutiveSummary
 
     assert ExecutiveSummary(doc_version="v1", text="synthesis").overview_grounded is False
+
+
+# ── Batch W: the shared qualifier-tolerant label-head gate benefits the summarizer ─
+#
+# ``_numbers_co_occur_in_a_clause`` is the ONE implementation shared with chat grounding.
+# The batch-W fix makes the anchor subset check key on the metric-label HEAD (qualifiers /
+# hedges / reporting verbs removed) so a faithful composed claim that ADDS such words around
+# a terse source figure is not wrongly dropped, while the metric-swap / cross-kind / net-vs-
+# gross teeth stay closed. These tests pin BOTH directions through the summarizer's adapter.
+
+
+def _cited(text: str) -> CitedClaim:
+    return CitedClaim(text=text, page=42, section="Financial Information")
+
+
+@pytest.mark.parametrize(
+    "claim,source",
+    [
+        ("It reported revenue of 120 crore.", "Revenue for the year was 120 crore."),
+        ("The Company's revenue was 120 crore.", "Revenue was 120 crore."),
+        ("Total revenue was 120 crore.", "Revenue was 120 crore."),
+        ("Consolidated revenue was 120 crore.", "Revenue was 120 crore."),
+        ("Revenue was approximately 120 crore.", "Revenue was 120 crore."),
+        ("Revenue stood at 120 crore.", "Revenue was 120 crore."),
+        ("Revenue reached 120 crore.", "Revenue was 120 crore."),
+        ("The company employs 5,000 people.", "The company had 5,000 employees."),
+        ("There are 12 subsidiaries.", "The company has 12 subsidiaries."),
+        (
+            "Consolidated property, plant and equipment was 450 crore.",
+            "Property, plant and equipment was 450 crore as at March 31, 2023.",
+        ),
+    ],
+)
+def test_summarization_batch_w_faithful_paraphrase_co_occurs(claim: str, source: str) -> None:
+    """SURVIVES (batch W, summarizer): a faithful qualified restatement co-occurs with its
+    label head + figure in a clause of the source, so the shared gate accepts it."""
+    assert summarizer._numbers_co_occur_in_a_clause(_cited(claim), _cited(source)) is True, claim
+
+
+@pytest.mark.parametrize(
+    "claim,source",
+    [
+        ("Profit was 120 crore.", "Revenue was 120 crore and profit was 20 crore."),
+        (
+            "EBITDA margin was 120 crore.",
+            "Revenue was 120 crore and EBITDA margin was 25%.",
+        ),
+        (
+            "Revenue was 120 crore in FY23.",
+            "Revenue was 120 crore in FY22 and 150 crore in FY23.",
+        ),
+        ("Gross profit was 120 crore.", "Net profit was 120 crore."),
+    ],
+)
+def test_summarization_batch_w_teeth_still_drop(claim: str, source: str) -> None:
+    """STILL DROPS (batch W teeth, summarizer): metric-swap, cross-kind swap, wrong-year and
+    net-vs-gross mis-attributions still fail the shared clause/whole-span gate."""
+    assert summarizer._numbers_co_occur_in_a_clause(_cited(claim), _cited(source)) is False, claim
+
+
+def test_summarization_batch_w_qualified_claim_survives_exec_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end (batch W): a qualifier-added composed claim survives the full exec-summary
+    build against a terse source, proving the fix reaches ``build_executive_summary`` and not
+    just the helper."""
+    store = _grouped_figure_store("Revenue was 120 crore in FY23.")
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Financials.",
+                "cited_claims": [
+                    {
+                        "text": "Total revenue was 120 crore in FY23.",
+                        "page": 42,
+                        "section": "Financials",
+                    },
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(store)
+    kept = {c.text for c in exec_summary.cited_claims}
+    assert "Total revenue was 120 crore in FY23." in kept

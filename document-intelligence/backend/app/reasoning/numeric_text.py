@@ -347,6 +347,96 @@ _STOPWORDS: frozenset[str] = frozenset(
     }
 )
 
+# Qualifier / non-distinguishing anchor tokens (batch W). These survive :func:`anchor_tokens`
+# (they are not in ``_STOPWORDS`` and are not numbers/scale words) yet carry NO metric
+# identity — they are subject nouns, entity words, hedges, scope words, and reporting/copula
+# verbs that a faithful LLM paraphrase freely ADDS around a terse RHP figure ("It *reported*
+# revenue of 120 crore", "The *Company's* revenue was 120 crore", "*Total* revenue was 120
+# crore", "Revenue *stood at* 120 crore", "The company *employs* 5,000 people"). Requiring
+# them as anchors wrongly DROPS faithful, judge-approved restatements. They are removed when
+# deriving a claim's LABEL HEAD (:func:`label_head_anchors`) so the subset check keys on the
+# genuine metric label only.
+#
+# CRUCIAL — what stays OUT of this set (the disambiguation teeth): genuine metric-label nouns
+# (revenue, profit, ebitda, margin, receivables, equipment, employees, subsidiaries, …) and
+# the distinguishing modifiers ``net``/``gross``/``operating``/``before``/``after``/``tax``
+# are NOT qualifiers, so "net profit" vs "gross profit" and "profit before tax" still bind to
+# the right figure. This set only removes words that are metric-identity-neutral.
+_QUALIFIER_STOPWORDS: frozenset[str] = frozenset(
+    {
+        # articles / determiners / possessives beyond the base stopwords
+        "these",
+        "those",
+        "such",
+        # entity / subject words (a figure's owner, never its metric identity)
+        "company",
+        "company's",
+        "companys",
+        "group",
+        "group's",
+        "firm",
+        "business",
+        "consolidated",
+        "standalone",
+        "they",
+        "there",
+        "he",
+        "she",
+        # scope words (do not distinguish one metric from another)
+        "total",
+        "overall",
+        "aggregate",
+        "combined",
+        # hedges (a faithful restatement may soften/round a verbatim figure)
+        "approximately",
+        "approx",
+        "about",
+        "around",
+        "roughly",
+        "nearly",
+        "almost",
+        "over",
+        "under",
+        "some",
+        "circa",
+        # copula / reporting / linking verbs that introduce a figure
+        "was",
+        "were",
+        "is",
+        "are",
+        "be",
+        "been",
+        "being",
+        "stood",
+        "reached",
+        "reported",
+        "recorded",
+        "posted",
+        "amounted",
+        "totalled",
+        "totaled",
+        "came",
+        "stands",
+        "reaches",
+        "reports",
+        "records",
+        "posts",
+        # count-verb ⇄ noun equivalences ("employs" ⇄ "employees", "has" ⇄ "have"):
+        # dropping the verb form lets "The company employs 5,000 people" bind to
+        # "…had 5,000 employees…" on the shared noun anchor ("people"/"employees" both
+        # kept, but the mismatched verb is not required on both sides).
+        "employs",
+        "employ",
+        "employed",
+        "employing",
+        "has",
+        "have",
+        "had",
+        "having",
+    }
+)
+
+
 # Filler words that appear in coordinated-list constructions but carry no metric
 # identity and must NOT be treated as a label-group when aligning a label-list to a
 # figure-list (batch S). "respectively" is the canonical marker of a positional list
@@ -544,6 +634,57 @@ def anchor_tokens(text: str) -> set[str]:
             continue
         anchors.add(stripped)
     return anchors
+
+
+# Synonym / morphological canonicalisation for LABEL-HEAD anchors (batch W). A faithful
+# paraphrase may swap a count VERB for its NOUN ("The company *employs* 5,000 people" vs
+# "…had 5,000 *employees*…") or a colloquial subject for the metric noun ("There are 12
+# *subsidiaries*" vs "The company *has* 12 subsidiaries" — here the shared head is the noun
+# "subsidiaries"). We map such surface variants to a single canonical head so the label-head
+# subset check binds them. This is INTENTIONALLY narrow: only well-known count-noun synonym
+# pairs are canonicalised; genuine metric distinctions (revenue vs profit, net vs gross) have
+# NO entries and therefore never collapse. Keys and values are already lower-cased.
+_ANCHOR_SYNONYMS: dict[str, str] = {
+    # headcount: the verb "employs" is already a qualifier (dropped), leaving "people";
+    # "people"/"staff"/"headcount"/"workforce" all denote the employee count.
+    "people": "employees",
+    "person": "employees",
+    "persons": "employees",
+    "staff": "employees",
+    "headcount": "employees",
+    "workforce": "employees",
+    "employee": "employees",
+    # counted-entity plural/singular normalisation so a count restatement aligns.
+    "subsidiary": "subsidiaries",
+    "plant": "plants",
+    "outlet": "outlets",
+    "store": "stores",
+    "employees": "employees",
+    "subsidiaries": "subsidiaries",
+}
+
+
+def _canonical_anchor(token: str) -> str:
+    """Canonicalise a single anchor to its label-head form (synonym/number normalisation)."""
+    return _ANCHOR_SYNONYMS.get(token, token)
+
+
+def label_head_anchors(text: str) -> set[str]:
+    """A claim's METRIC-LABEL HEAD anchors: :func:`anchor_tokens` minus non-distinguishing
+    qualifier words (batch W), with count-noun synonyms canonicalised.
+
+    ``anchor_tokens`` keeps every non-stopword, non-number, non-scale token — including the
+    subject/entity words, hedges, scope words and reporting/copula verbs a faithful LLM
+    paraphrase freely adds around a terse RHP figure. Requiring ALL of those as anchors made
+    the subset check asymmetric and over-strict: it tolerated extra words in the EVIDENCE but
+    not in the CLAIM, so "It reported revenue of 120 crore" / "The Company's revenue was 120
+    crore" / "Total revenue was 120 crore" were wrongly dropped against "Revenue was 120
+    crore". Stripping the qualifier set (:data:`_QUALIFIER_STOPWORDS`) leaves the genuine
+    metric label ("revenue", "net profit", "employees") so the check keys on metric IDENTITY,
+    not phrasing. The distinguishing modifiers net/gross/operating/before/after/tax are NOT
+    qualifiers, so "gross profit" vs "net profit" still bind to different figures.
+    """
+    return {_canonical_anchor(a) for a in anchor_tokens(text) if a not in _QUALIFIER_STOPWORDS}
 
 
 def _fragment_has_figure(fragment: str) -> bool:
@@ -814,6 +955,11 @@ def numbers_co_occur_in_a_clause(claim_text: str, evidence_text: str) -> bool:
     if not claim_figs:
         return True  # no figure to attribute; caller handles worded/other gates
     claim_anchors = anchor_tokens(claim_text)
+    # The claim's metric-label HEAD — anchors minus non-distinguishing qualifiers (batch W).
+    # Used for the subset checks so a faithful paraphrase that ADDS subject/hedge/reporting
+    # words ("It reported revenue of 120 crore") is not wrongly dropped, while the metric
+    # label ("revenue", "net profit") — and thus the disambiguation teeth — is preserved.
+    claim_head = label_head_anchors(claim_text)
     claim_periods = fiscal_periods(claim_text)
 
     # DISAMBIGUATION is needed only when the span holds more than one metric figure — the
@@ -833,7 +979,7 @@ def numbers_co_occur_in_a_clause(claim_text: str, evidence_text: str) -> bool:
     ambiguous = _candidate_metric_figure_count(evidence_text) > 1
     if not ambiguous:
         return all(
-            _whole_span_supports(figure, claim_anchors, claim_periods, evidence_text)
+            _whole_span_supports(figure, claim_head, claim_periods, evidence_text, claim_anchors)
             for figure in claim_figs
         )
 
@@ -847,15 +993,19 @@ def numbers_co_occur_in_a_clause(claim_text: str, evidence_text: str) -> bool:
         return _positional_binding_ok(claim_figs, claim_anchors, plist)
 
     # Genuine multi-candidate span: keep the strict clause gate so metric-swap /
-    # wrong-year attributions fail closed. Every claim figure must co-occur with all the
-    # claim's anchors (+ a compatible period, if named) inside a SINGLE clause.
+    # wrong-year attributions fail closed. Every claim figure must co-occur with the claim's
+    # LABEL-HEAD anchors (+ a compatible period, if named) inside a SINGLE clause. Keying on
+    # the label head (not the full anchor set) tolerates extra claim qualifiers ("Total
+    # revenue was 120 crore" against a "Revenue was 120 crore and profit was 20 crore" span
+    # still binds to the revenue clause) while the essential metric label must still bind to
+    # the RIGHT figure's clause — so metric-swap / wrong-year / cross-kind still fail closed.
     segs = clauses(evidence_text)
     for figure in claim_figs:
         matched = False
         for clause in segs:
             if figure not in typed_numeric_literals(clause):
                 continue
-            if not claim_anchors <= anchor_tokens(clause):
+            if not claim_head <= label_head_anchors(clause):
                 continue
             if claim_periods:
                 clause_periods = fiscal_periods(clause)
@@ -870,26 +1020,52 @@ def numbers_co_occur_in_a_clause(claim_text: str, evidence_text: str) -> bool:
 
 def _whole_span_supports(
     figure: TypedFigure,
-    claim_anchors: set[str],
+    claim_head: set[str],
     claim_periods: set[str],
     evidence_text: str,
+    claim_anchors: set[str] | None = None,
 ) -> bool:
-    """Whole-span anchor+figure(+period) membership — the unambiguous-figure fallback.
+    """Whole-span label-head+figure(+period) membership — the unambiguous-figure fallback.
 
     Used only when the span holds a single genuine metric figure (no other metric figure of
-    ANY kind to confuse it with — see :func:`_candidate_metric_figure_count`): the claim's
-    figure must appear in the span on value AND unit-kind, all the claim's label anchors
-    must be present somewhere in the span, and if the claim names a fiscal period the span
-    must name that same period (a span naming no period does not conflict). This rescues an
-    ordinary multi-token label ("Property, plant and equipment was 450 crore … as at
-    March 31, 2023") whose comma / label-internal "and" fragmented the clause, and still
-    preserves wrong-year on a single-figure span (the period membership check bites),
-    without admitting any ambiguous multi-figure attribution (which never reaches here).
+    ANY kind to confuse it with — see :func:`_candidate_metric_figure_count`). Because there
+    is exactly ONE candidate figure, no metric SWAP is possible; the only same-span teeth are
+    (a) the figure's value/kind/scale (checked here + by the scale gate) and (b) the fiscal
+    period. So the label alignment need only confirm the claim names the SAME metric, not that
+    it repeats every word the terse source used. The check therefore keys on the claim's
+    LABEL HEAD (:func:`label_head_anchors` — qualifiers/hedges/reporting verbs removed):
+
+      - the figure must appear in the span on value AND unit-kind;
+      - the claim's label-head anchors must be a SUBSET of the span's label-head anchors, so
+        a faithful paraphrase that ADDS qualifier words ("It reported revenue of 120 crore",
+        "The Company's revenue was 120 crore", "Total revenue was 120 crore", "Revenue stood
+        at 120 crore") is not wrongly dropped — while a genuinely different metric label
+        ("Gross profit" vs a span that only supports "Net profit") is NOT a subset and DROPS;
+      - if the claim's label head is EMPTY after qualifier removal (a bare "It was 120
+        crore"), require a non-trivial anchor INTERSECTION with the span instead of a vacuous
+        subset match, so a label-free claim does not float onto an arbitrary single figure;
+      - if the claim names a fiscal period, the span must name that same period (a span
+        naming no period does not conflict), preserving wrong-year on a single-figure span.
+
+    This rescues an ordinary multi-token label ("Property, plant and equipment was 450 crore
+    … as at March 31, 2023") whose comma / label-internal "and" fragmented the clause, and
+    every faithful qualified restatement, without admitting any ambiguous multi-figure
+    attribution (which never reaches here).
     """
     if figure not in typed_numeric_literals(evidence_text):
         return False
-    if not claim_anchors <= anchor_tokens(evidence_text):
-        return False
+    span_head = label_head_anchors(evidence_text)
+    if claim_head:
+        if not claim_head <= span_head:
+            return False
+    else:
+        # Label-free claim (all its anchors were qualifiers): require a non-trivial shared
+        # anchor with the span rather than a vacuous subset match, so "It was 120 crore" does
+        # not float onto an arbitrary lone figure. The intersection uses the FULL anchor sets
+        # (qualifiers included) so a bare restatement that still shares a subject word binds.
+        full_claim_anchors = claim_anchors if claim_anchors is not None else set()
+        if not (full_claim_anchors & anchor_tokens(evidence_text)):
+            return False
     if claim_periods:
         span_periods = fiscal_periods(evidence_text)
         if span_periods and not (claim_periods & span_periods):
