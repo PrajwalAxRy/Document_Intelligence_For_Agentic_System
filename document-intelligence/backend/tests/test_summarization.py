@@ -805,17 +805,24 @@ def test_summarization_metric_swap_survives_scale_relaxation_still_dropped(
 
 def test_summarization_clause_split_preserves_grouped_and_decimal() -> None:
     """Direct (finding 1): the clause splitter no longer breaks on a ``.``/``,`` that
-    sits between digits, while genuine sentence/coordination boundaries still split."""
-    assert summarizer._clauses("Total offer size was 1,200 crore") == [
-        "Total offer size was 1,200 crore"
-    ]
-    assert summarizer._clauses("Margin was 12.5 percent") == ["Margin was 12.5 percent"]
-    assert summarizer._clauses("Issued 1,20,000 equity shares") == ["Issued 1,20,000 equity shares"]
+    sits between digits, while genuine sentence/coordination boundaries still split.
+
+    The clause splitter now lives in the SHARED :mod:`app.reasoning.numeric_text`
+    module (batch R) so the summarizer and the chat grounding numeric gate use ONE
+    implementation; this asserts that shared helper directly."""
+    from app.reasoning.numeric_text import clauses
+
+    assert clauses("Total offer size was 1,200 crore") == ["Total offer size was 1,200 crore"]
+    assert clauses("Margin was 12.5 percent") == ["Margin was 12.5 percent"]
+    assert clauses("Issued 1,20,000 equity shares") == ["Issued 1,20,000 equity shares"]
     # Coordination and sentence boundaries still segment.
-    assert summarizer._clauses("Revenue was 120 crore and profit was 20 crore") == [
+    assert clauses("Revenue was 120 crore and profit was 20 crore") == [
         "Revenue was 120 crore",
         "profit was 20 crore",
     ]
+    # Abbreviation dots (Rs.) are not clause boundaries (batch R): a metric label stays
+    # attached to its abbreviated-currency figure.
+    assert clauses("Revenue was Rs. 120 Cr") == ["Revenue was Rs. 120 Cr"]
 
 
 def test_summarization_numeric_tokens_are_decimals() -> None:

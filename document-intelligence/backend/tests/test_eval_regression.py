@@ -210,6 +210,63 @@ import copy  # noqa: E402
 import re  # noqa: E402
 
 
+class TestGoldenSchemaSpansResolve:
+    """Golden-schema validation (batch R finding 3): every answerable item's source-span
+    excerpt must resolve on its stated page in the built eval corpus.
+
+    fact-007 previously pointed at a footer/copyright excerpt ("d/b/a Tiger Data …")
+    that eval.corpus.build_eval_chunks() drops entirely — a label pointing at absent
+    evidence that capped factual recall. This test would have caught it and prevents
+    recurrence: for EVERY non-not_in_doc golden item, each span excerpt substring must
+    be locatable AND land on the span's stated page.
+    """
+
+    def test_every_answerable_span_excerpt_resolves_on_its_page(self, golden) -> None:  # type: ignore[no-untyped-def]
+        import re
+
+        import corpus as corpus_mod  # eval/corpus.py (eval dir on sys.path)
+
+        chunks = corpus_mod.build_eval_chunks()
+
+        def _norm(t: str) -> str:
+            return re.sub(r"\s+", " ", t).strip().lower()
+
+        # Chunk text grouped by page, whitespace-normalised, for STRICT substring
+        # containment (not the fuzzy token-overlap fallback in locate_excerpt): a gold
+        # excerpt must appear VERBATIM (modulo whitespace) in a chunk on its stated page.
+        text_by_page: dict[int, str] = {}
+        for c in chunks:
+            p = c.metadata.page_start
+            text_by_page[p] = text_by_page.get(p, "") + " " + _norm(c.text)
+
+        problems: list[str] = []
+        checked = 0
+        for item in golden.items:
+            if item.category.value == "not_in_doc":
+                # not_in_doc items intentionally carry no gold spans.
+                assert (
+                    not item.source_spans
+                ), f"{item.id}: not_in_doc item must have no source_spans"
+                continue
+            for span in item.source_spans:
+                if not span.excerpt:
+                    continue
+                checked += 1
+                needle = _norm(span.excerpt)
+                page_text = text_by_page.get(span.page, "")
+                if needle not in page_text:
+                    # Report where it DOES land (if anywhere) to speed diagnosis.
+                    landed = corpus_mod.locate_excerpt(span.excerpt, chunks)
+                    problems.append(
+                        f"{item.id}: excerpt not present verbatim on stated page "
+                        f"{span.page} (nearest match page={landed}): {span.excerpt[:60]!r}"
+                    )
+        assert checked > 0, "no answerable span excerpts were checked"
+        assert not problems, "golden spans point at absent/mislocated evidence:\n" + "\n".join(
+            problems
+        )
+
+
 class TestGenerationGate:
     def test_generation_gate_passes_on_recorded_reference(self, golden) -> None:  # type: ignore[no-untyped-def]
         """The committed recorded-generation fixture clears every documented floor."""

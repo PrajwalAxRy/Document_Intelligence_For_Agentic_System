@@ -21,16 +21,16 @@
   "tolerance": 0.05,
   "k": 5,
   "overall": {
-    "precision_at_k": 0.17333333333333334,
-    "recall_at_k": 0.85,
-    "mrr_at_k": 0.6744444444444445
+    "precision_at_k": 0.1793103448275862,
+    "recall_at_k": 0.8793103448275862,
+    "mrr_at_k": 0.6977011494252874
   },
   "slices": {
     "factual": {
-      "count": 9,
-      "precision_at_k": 0.13333333333333336,
-      "recall_at_k": 0.6666666666666666,
-      "mrr_at_k": 0.5777777777777778
+      "count": 8,
+      "precision_at_k": 0.15000000000000002,
+      "recall_at_k": 0.75,
+      "mrr_at_k": 0.65
     },
     "table": {
       "count": 13,

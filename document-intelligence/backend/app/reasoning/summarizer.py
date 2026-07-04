@@ -50,11 +50,10 @@ from app.models.summaries import (
 )
 from app.reasoning.grounding import support_check
 from app.reasoning.numeric_text import (
+    normalize_text,
+    numbers_co_occur_in_a_clause,
     numeric_literals,
-    strip_fiscal_years,
-    typed_numeric_literals,
 )
-from app.reasoning.units import parse_scale
 
 logger = get_logger(__name__)
 
@@ -130,53 +129,8 @@ def is_substantive(claim: CitedClaim) -> bool:
 
 
 def _normalize(text: str) -> str:
-    return re.sub(r"\s+", " ", text.strip().lower())
-
-
-# Numeric tokens: integers/decimals with optional thousands separators (both the
-# Western 1,200 and the Indian 1,20,000 grouping) or a decimal part. Compared as
-# Decimals so 120 == 120.0 (a faithful claim is not dropped over formatting) while
-# an altered figure (920 vs 120) still fails.
-_NUMBER_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
-
-# Non-numeric anchor tokens: strip pure-number and trivial stopword tokens so the
-# comparison keys on the claim's SUBJECT/LABEL words (e.g. "profit", "revenue"),
-# which is what distinguishes a metric-swap fabrication from a faithful restatement.
-_STOPWORDS = frozenset(
-    {
-        "the",
-        "a",
-        "an",
-        "of",
-        "to",
-        "in",
-        "on",
-        "at",
-        "for",
-        "and",
-        "or",
-        "is",
-        "was",
-        "were",
-        "are",
-        "be",
-        "as",
-        "by",
-        "with",
-        "its",
-        "it",
-        "that",
-        "this",
-        "from",
-        "per",
-        "will",
-        "has",
-        "have",
-        "had",
-        "which",
-        "their",
-    }
-)
+    """Whitespace-collapsed, lower-cased text (delegates to the shared helper)."""
+    return normalize_text(text)
 
 
 def _numeric_tokens(text: str) -> set[Decimal]:
@@ -192,138 +146,22 @@ def _numeric_tokens(text: str) -> set[Decimal]:
     return numeric_literals(text)
 
 
-# Fiscal-period tokens the composed claim may name (``FY23``, ``FY 2023``,
-# ``F.Y. 22-23``). When a claim names a period, a supporting source CLAUSE must
-# name the SAME period — this blocks wrong-year attribution ("Revenue was 120
-# crore in FY23" where 120 is really the FY22 figure). Normalised to compact
-# uppercase (``fy23``) so ``FY 23`` and ``FY23`` compare equal.
-_FISCAL_YEAR_TOKEN_RE = re.compile(r"F\.?Y\.?\s*\d{2,4}(?:\s*[-/]\s*\d{2,4})?", re.IGNORECASE)
-
-# Clause boundaries inside a single source claim: sentence terminators and the
-# common list/coordination separators. We split a source claim into clauses so
-# that a number and the label it belongs to must co-occur in ONE clause, rather
-# than merely appearing somewhere in the whole (possibly multi-metric) claim.
-#
-# CRITICAL (finding 1 regression): a ``.`` or ``,`` that sits BETWEEN two digits is
-# a decimal point or a thousands separator (``1,200``, ``12.5``, Indian
-# ``1,20,000``), NOT a clause boundary. Splitting on it shreds a grouped/decimal
-# figure ("1,200 crore" → ["1", "200 crore"]) and then no clause contains the whole
-# number, so a FAITHFUL numeric claim is wrongly dropped. We therefore only treat a
-# ``.``/``,`` as a boundary when it is NOT flanked by digits on both sides; ``;`` and
-# the coordinator ``and`` are always boundaries. Grouping/decimals are separately
-# normalised to Decimal by :func:`_numeric_tokens` before clause association, so the
-# comparison is on values, not surface form.
-_CLAUSE_SPLIT_RE = re.compile(r"(?<!\d)[.,](?!\d)|[;]|\band\b", re.IGNORECASE)
-
-
-def _fiscal_periods(text: str) -> set[str]:
-    """Normalised fiscal-period tokens a piece of text names (e.g. ``{"fy23"}``)."""
-    periods: set[str] = set()
-    for m in _FISCAL_YEAR_TOKEN_RE.finditer(text):
-        periods.add(re.sub(r"[.\s]", "", m.group()).lower())
-    return periods
-
-
-def _anchor_tokens(text: str) -> set[str]:
-    """The claim's key non-numeric words (subject/label), stopwords/numbers removed.
-
-    Fiscal-year tokens are stripped first (finding 3) so ``fy23`` is never treated
-    as a subject/label anchor — periods are handled separately by
-    :func:`_fiscal_periods`.
-
-    Scale words (crore/Cr/lakh/Lac/million/mn/billion/bn/thousand) are EXCLUDED from
-    the anchor set (finding 2): treating a spelled-out scale word as a required
-    subject/label anchor would wrongly drop a faithful composed claim "Revenue was
-    120 crore" against a source "Revenue was 120 Cr" (source abbreviates; the composer
-    spells out). Scale fidelity is reconciled by :func:`app.reasoning.units.parse_scale`
-    (shared vocabulary — crore≡Cr, lakh≡Lac, mn/bn), so dropping scale words here does
-    not weaken the number↔label association: the number and its metric label still
-    have to co-occur in one clause.
-    """
-    words = strip_fiscal_years(_normalize(text)).split()
-    anchors: set[str] = set()
-    for w in words:
-        stripped = w.strip("₹%.,()")
-        if not stripped or stripped in _STOPWORDS:
-            continue
-        if _NUMBER_RE.fullmatch(stripped):
-            continue
-        # A pure scale token (crore/Cr/lakh/Lac/mn/bn/thousand) is not a metric label;
-        # excluding it lets spelled-vs-abbreviated variants of the same figure match.
-        if parse_scale(stripped) is not None:
-            continue
-        anchors.add(stripped)
-    return anchors
-
-
-def _clauses(text: str) -> list[str]:
-    """Segment a source claim into clauses on sentence/coordination boundaries.
-
-    ``"Revenue was 120 crore and profit was 20 crore"`` →
-    ``["Revenue was 120 crore ", " profit was 20 crore"]`` so a composed claim's
-    number must co-occur with its label inside a SINGLE clause, not merely inside
-    the whole multi-metric source claim.
-    """
-    parts = [c.strip() for c in _CLAUSE_SPLIT_RE.split(text)]
-    return [c for c in parts if c]
-
-
 def _numbers_co_occur_in_a_clause(claim: CitedClaim, src: CitedClaim) -> bool:
     """Each composed number must co-occur with its label (+period) in ONE clause.
 
-    This is the core of the metric-swap fix (finding 1). It is NOT enough for the
-    composed claim's number to appear *somewhere* in the source claim and its label
-    to appear *somewhere else* — a single source claim that bundles two metrics
-    sharing a unit ("Revenue was 120 crore and profit was 20 crore") would let a
-    swap ("Profit was 120 crore") slip through under whole-claim set membership.
-
-    Instead we segment the source claim into clauses and require, for EVERY numeric
-    literal the composed claim asserts, a SINGLE source clause that contains BOTH:
-
-    - that exact number matched on BOTH value AND unit-kind (fiscal-years stripped) —
-      unit-kind distinguishes ``%`` / currency / bps / pp / x / ordinal from a bare
-      number, so a count→percentage reframe ("Attrition count was 12" → "Attrition was
-      12%") DROPS because the clause has a bare ``12`` not a ``12%`` (batch P); scale
-      words (crore≡Cr) carry the bare kind and are reconciled by the scale/anchor gate,
-      so a faithful abbreviated-vs-spelled figure still SURVIVES, AND
-    - all of the composed claim's non-numeric anchor tokens (subject/label), AND
-    - if the composed claim names a fiscal period, that same period.
-
-    Fail-closed: if any composed number cannot find such a clause, the source claim
-    does not support it. Examples that now DROP:
-      * source "Revenue was 120 crore and profit was 20 crore" ⊬ "Profit was 120
-        crore" (120 lives in the *revenue* clause, not the profit clause);
-      * source "Revenue was 120 crore in FY22 and 150 crore in FY23" ⊬ "Revenue was
-        120 crore in FY23" (120 lives in the FY22 clause — wrong-year attribution).
+    Thin adapter over the shared :func:`app.reasoning.numeric_text.numbers_co_occur_in_a_clause`
+    (the ONE implementation now used by BOTH the summarizer and the chat grounding numeric
+    gate — batch R). It is NOT enough for the composed claim's number to appear
+    *somewhere* in the source claim and its label *somewhere else*: a single source
+    claim bundling two metrics that share a unit ("Revenue was 120 crore and profit was
+    20 crore") would let a swap ("Profit was 120 crore") slip through under whole-claim
+    set membership. The shared helper segments the source into clauses and requires,
+    for EVERY figure the composed claim asserts, a SINGLE clause that contains that
+    figure (value AND unit-kind), all the claim's non-numeric anchor tokens, and — if
+    the claim names a fiscal period — that same period (bare calendar years and FY
+    tokens align). Fail-closed: any figure without such a clause → unsupported.
     """
-    claim_figs = typed_numeric_literals(claim.text)
-    claim_anchors = _anchor_tokens(claim.text)
-    claim_periods = _fiscal_periods(claim.text)
-
-    clauses = _clauses(src.text)
-    for figure in claim_figs:
-        matched = False
-        for clause in clauses:
-            if figure not in typed_numeric_literals(clause):
-                continue
-            if not claim_anchors <= _anchor_tokens(clause):
-                continue
-            # Period discipline (blocks wrong-year attribution) without over-
-            # rejecting a period shared at the tail of a multi-metric claim: the
-            # clause carrying the number must not name a DIFFERENT period from the
-            # one the composed claim asserts. A clause that names no period (the
-            # period sits elsewhere in the source claim) does not conflict; a clause
-            # that names a competing period (120 in the "FY22" clause vs a composed
-            # "FY23") does and is rejected.
-            if claim_periods:
-                clause_periods = _fiscal_periods(clause)
-                if clause_periods and not (claim_periods & clause_periods):
-                    continue
-            matched = True
-            break
-        if not matched:
-            return False
-    return True
+    return numbers_co_occur_in_a_clause(claim.text, src.text)
 
 
 def _prefilter_matching_sources(claim: CitedClaim, pool: list[CitedClaim]) -> list[CitedClaim]:

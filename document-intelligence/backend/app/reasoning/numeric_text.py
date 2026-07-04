@@ -295,6 +295,250 @@ def kind_from_unit(unit: str | None) -> str:
     return ""
 
 
+# ── Clause-level figure↔label↔period attribution (shared summarizer ⇄ grounding) ─
+#
+# Both the summarizer's pool-support check and the chat grounding numeric gate must
+# require that an asserted figure co-occurs with its metric LABEL — and, if the claim
+# names a fiscal period, that PERIOD — inside a SINGLE clause of the cited evidence,
+# not merely somewhere in the whole (possibly multi-metric) span. Whole-span set
+# membership admits a metric swap ("profit was 120 crore" against "revenue was 120
+# crore and profit was 20 crore") and a wrong-year attribution ("revenue was 120
+# crore in FY23" against "…120 crore in FY22 and 150 crore in FY23"). This section is
+# the ONE implementation of that discipline; the summarizer and grounding both import
+# it so the two paths can never diverge.
+
+# Stopwords stripped before keying on a claim's SUBJECT/LABEL words. These carry no
+# metric identity, so requiring them as anchors would be noise; keeping the metric
+# label words ("profit", "revenue", "margin") is what distinguishes a metric swap
+# from a faithful restatement.
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "of",
+        "to",
+        "in",
+        "on",
+        "at",
+        "for",
+        "and",
+        "or",
+        "is",
+        "was",
+        "were",
+        "are",
+        "be",
+        "as",
+        "by",
+        "with",
+        "its",
+        "it",
+        "that",
+        "this",
+        "from",
+        "per",
+        "will",
+        "has",
+        "have",
+        "had",
+        "which",
+        "their",
+    }
+)
+
+# A fiscal-period token a claim/clause may name — ``FY23``, ``FY 2023``,
+# ``F.Y. 22-23`` — used for period discipline. A calendar year is handled separately
+# (see :func:`fiscal_periods`) so a bare ``2023`` and an ``FY23`` are treated as the
+# SAME period, per batch-R "Also".
+_FISCAL_YEAR_TOKEN_RE = re.compile(r"F\.?Y\.?\s*(\d{2,4})(?:\s*[-/]\s*(\d{2,4}))?", re.IGNORECASE)
+
+# A bare 4-digit calendar year (1900–2099) that reads as a fiscal PERIOD for the
+# co-occurrence discipline. Recognised so a claim that asserts "in 2023" and a span
+# clause that says "in FY23" (or vice-versa) share a period token. This is the period
+# axis only — it does NOT reintroduce the year as an accounted numeric literal (that
+# stays stripped by :func:`strip_fiscal_years`).
+_CALENDAR_YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
+
+# Common financial/currency abbreviations whose trailing ``.`` is NOT a clause
+# boundary. Splitting on the period in "Rs. 120 Cr" would sever the metric label
+# ("Revenue … Rs") from its figure ("120 Cr") and wrongly drop a FAITHFUL claim whose
+# source abbreviates the currency (the common phrasing direction). Their periods are
+# protected (Python ``re`` forbids a variable-width look-behind, so we neutralise the
+# abbreviation dot before splitting; see :func:`clauses`).
+_ABBREV_BEFORE_DOT: frozenset[str] = frozenset(
+    {
+        "rs",
+        "inr",
+        "no",
+        "nos",
+        "ltd",
+        "pvt",
+        "co",
+        "corp",
+        "inc",
+        "vs",
+        "approx",
+        "est",
+        "fig",
+        "sec",
+        "art",
+        "cl",
+        "para",
+        "pg",
+        "p",
+    }
+)
+_ABBREV_DOT_RE = re.compile(
+    rf"\b({'|'.join(sorted(_ABBREV_BEFORE_DOT, key=len, reverse=True))})\.", re.IGNORECASE
+)
+_ABBREV_SENTINEL = "\x00"  # stands in for a protected abbreviation dot during split
+
+# Clause boundaries inside a piece of evidence: sentence terminators and the common
+# list/coordination separators. CRITICAL: a ``.``/``,`` flanked by digits is a
+# decimal point / thousands separator (``1,200``, ``12.5``, Indian ``1,20,000``), NOT
+# a clause boundary — splitting there would shred a grouped/decimal figure so no
+# clause holds the whole number and a FAITHFUL numeric claim would be wrongly dropped.
+# We therefore treat ``.``/``,`` as a boundary only when NOT flanked by digits on both
+# sides; ``;`` and the coordinator ``and`` are always boundaries. Abbreviation dots
+# (``Rs.``) are neutralised beforehand so they are not boundaries either.
+_CLAUSE_SPLIT_RE = re.compile(r"(?<!\d)[.,](?!\d)|[;]|\band\b", re.IGNORECASE)
+
+# Anchor tokenisation: numbers/currency/percent are stripped so the anchor keys on the
+# metric label; a leading/trailing scale word (crore/Cr/…) is excluded so a spelled
+# ``120 crore`` and abbreviated ``120 Cr`` still share their non-scale anchors.
+_ANCHOR_NUMBER_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+_ANCHOR_WS_RE = re.compile(r"\s+")
+
+
+def normalize_text(text: str) -> str:
+    """Whitespace-collapsed, lower-cased text for clause/anchor comparison."""
+    return _ANCHOR_WS_RE.sub(" ", text.strip().lower())
+
+
+def _normalize_fy_year(year_a: str, year_b: str | None) -> str:
+    """Normalise an ``FY`` token's captured year(s) to a canonical 4-digit year string.
+
+    ``FY23`` → ``"2023"``; ``FY2023`` → ``"2023"``; ``FY 22-23`` → ``"2023"`` (the
+    later year of a span). Returned as the bare 4-digit year so an ``FY23`` token and a
+    bare calendar ``2023`` compare EQUAL (batch-R "Also": FY and calendar years align).
+    """
+    end = year_b or year_a
+    n = int(end)
+    if n < 100:  # two-digit year → 20xx
+        n += 2000
+    return str(n)
+
+
+def fiscal_periods(text: str) -> set[str]:
+    """Normalised fiscal-period tokens a piece of text names (e.g. ``{"2023"}``).
+
+    Recognises BOTH ``FY``-style tokens (``FY23``/``F.Y. 2022-23``) and bare 4-digit
+    calendar years (``2023``), normalising each to its canonical 4-digit year string so
+    ``FY23`` and ``2023`` are treated as the SAME period. This is the shared period axis
+    for the clause-level co-occurrence gate; it is deliberately independent of
+    :func:`strip_fiscal_years` (which removes year DIGITS from the numeric-literal set)
+    — a year is never an accounted magnitude, but it IS a period discriminator here.
+    """
+    periods: set[str] = set()
+    for m in _FISCAL_YEAR_TOKEN_RE.finditer(text):
+        periods.add(_normalize_fy_year(m.group(1), m.group(2)))
+    # Strip the FY tokens before scanning bare years so an ``FY23-24`` range's inner
+    # digits are not also read as bare calendar years (already captured above).
+    without_fy = _FISCAL_YEAR_TOKEN_RE.sub(" ", text)
+    for m in _CALENDAR_YEAR_RE.finditer(without_fy):
+        periods.add(m.group())
+    return periods
+
+
+def anchor_tokens(text: str) -> set[str]:
+    """The claim's key non-numeric words (subject/label), stopwords/numbers/scale removed.
+
+    Fiscal-year tokens are stripped first so ``fy23`` is never treated as a label
+    anchor (periods are handled by :func:`fiscal_periods`). Scale words (crore/Cr/lakh/
+    …) are excluded so a spelled ``120 crore`` and an abbreviated ``120 Cr`` share their
+    non-scale anchors — scale reconciliation is the scale gate's job, not the anchor's.
+    """
+    from app.reasoning.units import parse_scale
+
+    words = strip_fiscal_years(normalize_text(text)).split()
+    anchors: set[str] = set()
+    for w in words:
+        stripped = w.strip("₹%.,()")
+        if not stripped or stripped in _STOPWORDS:
+            continue
+        if _ANCHOR_NUMBER_RE.fullmatch(stripped):
+            continue
+        if parse_scale(stripped) is not None:
+            continue
+        anchors.add(stripped)
+    return anchors
+
+
+def clauses(text: str) -> list[str]:
+    """Segment evidence into clauses on sentence/coordination boundaries.
+
+    ``"Revenue was 120 crore and profit was 20 crore"`` →
+    ``["Revenue was 120 crore", "profit was 20 crore"]`` so an asserted number must
+    co-occur with its label inside a SINGLE clause, not merely inside the whole span.
+
+    A trailing abbreviation dot (``Rs.``, ``Ltd.``) is NOT a clause boundary — splitting
+    there would sever a metric label from an abbreviated-currency figure ("Revenue …
+    Rs. 120 Cr") and wrongly drop a faithful claim; those dots are neutralised before
+    the split and restored afterwards.
+    """
+    protected = _ABBREV_DOT_RE.sub(lambda m: m.group(1) + _ABBREV_SENTINEL, text)
+    parts = [c.replace(_ABBREV_SENTINEL, ".").strip() for c in _CLAUSE_SPLIT_RE.split(protected)]
+    return [c for c in parts if c]
+
+
+def numbers_co_occur_in_a_clause(claim_text: str, evidence_text: str) -> bool:
+    """Every figure the claim asserts co-occurs with its label (+period) in ONE clause.
+
+    The shared core of the metric-swap / wrong-year fix. It is NOT enough for a claim's
+    number to appear *somewhere* in the evidence and its label *somewhere else*: a span
+    that bundles two metrics sharing a unit ("Revenue was 120 crore and profit was 20
+    crore") would let a swap ("Profit was 120 crore") slip through under whole-span set
+    membership. Instead we segment the evidence into clauses and require, for EVERY
+    typed numeric figure the claim asserts, a SINGLE evidence clause that contains:
+
+      - that exact figure matched on BOTH value AND unit-kind (fiscal-years stripped);
+      - all of the claim's non-numeric anchor tokens (subject/label); and
+      - if the claim names a fiscal period, that same period (a clause naming a
+        DIFFERENT period is rejected; a clause naming no period does not conflict).
+
+    Fail-closed: if any asserted figure cannot find such a clause, ``False``.
+    Examples that DROP:
+      * evidence "Revenue was 120 crore and profit was 20 crore" ⊬ "Profit was 120
+        crore" (120 lives in the *revenue* clause, not the profit clause);
+      * evidence "Revenue was 120 crore in FY22 and 150 crore in FY23" ⊬ "Revenue was
+        120 crore in FY23" (120 lives in the FY22 clause — wrong-year attribution).
+    """
+    claim_figs = typed_numeric_literals(claim_text)
+    if not claim_figs:
+        return True  # no figure to attribute; caller handles worded/other gates
+    claim_anchors = anchor_tokens(claim_text)
+    claim_periods = fiscal_periods(claim_text)
+
+    segs = clauses(evidence_text)
+    for figure in claim_figs:
+        matched = False
+        for clause in segs:
+            if figure not in typed_numeric_literals(clause):
+                continue
+            if not claim_anchors <= anchor_tokens(clause):
+                continue
+            if claim_periods:
+                clause_periods = fiscal_periods(clause)
+                if clause_periods and not (claim_periods & clause_periods):
+                    continue
+            matched = True
+            break
+        if not matched:
+            return False
+    return True
+
+
 def typed_numeric_literals(text: str, *, strip_fy: bool = True) -> set[TypedFigure]:
     """The set of unit-aware numeric figures asserted by ``text``.
 

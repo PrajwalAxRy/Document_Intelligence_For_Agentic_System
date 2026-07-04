@@ -63,7 +63,7 @@ Real hermetic BM25 baseline in parentheses (deterministic scorer, 36-item v0.2):
 
 | Slice | recall@5 (baseline) | precision@5 (baseline) | MRR@5 (baseline) |
 |---|---|---|---|
-| factual | ≥ 0.55 (0.667) | ≥ 0.10 (0.133) | ≥ 0.45 (0.578) |
+| factual | ≥ 0.55 (0.750) | ≥ 0.10 (0.150) | ≥ 0.45 (0.650) |
 | table | ≥ 0.70 (0.923) | ≥ 0.13 (0.185) | ≥ 0.55 (0.718) |
 | synthesis | ≥ 0.80 (0.938) | ≥ 0.15 (0.200) | ≥ 0.60 (0.713) |
 | not_in_doc | n/a (no gold spans) | n/a | n/a |
@@ -126,7 +126,7 @@ Real recorded-reference numbers in parentheses (deterministic scorer, v0.2):
 
 | Slice | faithfulness | answer_relevance | citation_correctness |
 |---|---|---|---|
-| factual | ≥ 0.45 (0.579) | ≥ 0.85 (1.00) | ≥ 0.90 (1.00) |
+| factual | ≥ 0.45 (0.568) | ≥ 0.85 (1.00) | ≥ 0.90 (1.00) |
 | table | ≥ 0.50 (0.614) | ≥ 0.85 (1.00) | ≥ 0.90 (1.00) |
 | synthesis | ≥ 0.15 (0.210) | ≥ 0.85 (1.00) | ≥ 0.85 (1.00) |
 | not_in_doc | ≥ 0.90 (1.00) | ≥ 0.90 (1.00) | ≥ 0.90 (1.00) |

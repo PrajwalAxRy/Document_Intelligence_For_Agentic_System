@@ -90,16 +90,11 @@
     {
       "id": "fact-007",
       "question": "Which company or brand publishes the blog this article appears on?",
-      "category": "factual",
+      "category": "not_in_doc",
       "difficulty": "easy",
-      "expected_answer": "Timescale, Inc., doing business as Tiger Data.",
-      "source_spans": [
-        {
-          "page": 20,
-          "section": "General-Purpose vs. Domain-Specific Embedding Models: How to Choose?",
-          "excerpt": "2026 (c) Timescale, Inc., d/b/a Tiger Data. All rights reserved."
-        }
-      ]
+      "expected_answer": "This information is not present in the document.",
+      "source_spans": [],
+      "notes": "The publisher (Timescale, Inc. d/b/a Tiger Data) appears only in the site chrome/footer copyright line, which the eval chunker (eval/corpus.py build_eval_chunks) drops along with the pre-first-heading navigation. No chunk in the built corpus contains 'Timescale, Inc.', 'd/b/a Tiger Data', or 'All rights reserved', so the answer is structurally unretrievable from the chunked corpus and the correct grounded behavior is abstention. Retained under the original id (fact-007) to preserve item numbering; recategorised from factual to not_in_doc (batch R)."
     },
     {
       "id": "fact-008",

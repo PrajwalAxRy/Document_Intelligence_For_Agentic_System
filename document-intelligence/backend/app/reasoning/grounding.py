@@ -61,6 +61,7 @@ from app.models.retrieval import SearchResult
 from app.reasoning.numeric_text import (
     TypedFigure,
     kind_from_unit,
+    numbers_co_occur_in_a_clause,
     numeric_literals,
     strip_fiscal_years,
     typed_numeric_literals,
@@ -370,7 +371,14 @@ def _numbers_all_accounted(
     span "120 Cr" survives instead of being falsely dropped on a spelled-vs-abbreviated
     mismatch.
     """
-    calc_values = {c.value for c in referenced_calcs}
+    # Scale-qualified calc figures (batch R finding 2): a referenced calc backs a
+    # SCALE-QUALIFIED claim figure only when the calc carries the SAME scale. ``120``
+    # (calc, scale=None) must NOT satisfy a claim "120 crore" against a span "120 lakh"
+    # — that admits a 100x crore-vs-lakh error. A bare (scale-less) claim figure is
+    # still backed by a bare calc value (see the scale block below).
+    calc_scaled: set[tuple[Decimal, Scale]] = {
+        (c.value, c.scale) for c in referenced_calcs if c.scale is not None
+    }
     # Typed calc figures: a referenced calc backs a claim figure on value AND unit-kind
     # (its ``unit`` label mapped via :func:`kind_from_unit` — e.g. a growth calc with
     # unit "%" backs a "20%" claim). We also admit the BARE kind for each calc value so a
@@ -405,19 +413,56 @@ def _numbers_all_accounted(
         if figure not in accounted_typed:
             return False
 
+    # Clause-level figure↔label↔period attribution (batch R finding 1) — the shared
+    # discipline the summarizer already enforces. Whole-span SET membership (above)
+    # admits a metric swap ("Profit was 120 crore" against a span "Revenue was 120
+    # crore and profit was 20 crore") and a wrong-year attribution ("Revenue was 120
+    # crore in FY23" against "…120 crore in FY22 and 150 crore in FY23"), because 120
+    # appears *somewhere* and "profit"/"FY23" appear *somewhere else*. We therefore
+    # additionally require, for every claim figure that is NOT calc-backed, a SINGLE
+    # span clause co-locating that figure with the claim's anchor tokens and (if the
+    # claim asserts a fiscal period) that period. A calc-backed figure lives in the
+    # calc, not the span clause, so it is exempt from this span-clause requirement (its
+    # value/scale/kind fidelity is enforced by the typed + scale gates against the calc).
+    span_only_claim = _figures_not_calc_backed(claim_text, calc_typed)
+    if span_only_claim and not numbers_co_occur_in_a_clause(span_only_claim, span_text):
+        return False
+
     # Finding 2 — scale fidelity: every scale-qualified figure in the claim must be
-    # matched at the SAME scale in the span (or be calc-backed by value). This turns
-    # a crore-vs-lakh comparison from "equal" into a rejected 100x mismatch.
+    # matched at the SAME scale in the span (or by a referenced calc carrying the SAME
+    # scale). This turns a crore-vs-lakh comparison from "equal" into a rejected 100x
+    # mismatch, and (batch R) refuses a scale-less calc as backing for a scaled claim.
     claim_scaled = _scaled_literals(claim_text)
     if claim_scaled:
         span_scaled = _scaled_literals(span_text)
         for value, scale in claim_scaled:
             if (value, scale) in span_scaled:
                 continue
-            if value in calc_values:
+            if (value, scale) in calc_scaled:
                 continue
             return False
     return True
+
+
+def _figures_not_calc_backed(claim_text: str, calc_typed: set[TypedFigure]) -> str:
+    """The claim text with calc-backed figures neutralised for the clause gate.
+
+    The clause co-occurrence gate must run only on figures the SPAN is expected to
+    carry — a calc-derived figure ("Revenue grew 20% [calc-0]") lives in the calc, not
+    in a span clause, so subjecting it to the span-clause requirement would wrongly
+    drop a legitimately calc-backed claim. We blank out any numeric literal whose typed
+    figure is backed by a referenced calc, leaving the remaining (span-expected)
+    figures for :func:`numbers_co_occur_in_a_clause`. If no calc-backed figures exist
+    the text is returned unchanged.
+    """
+    if not calc_typed:
+        return claim_text
+
+    def _blank(m: re.Match[str]) -> str:
+        fig = next(iter(typed_numeric_literals(m.group())), None)
+        return " " if fig is not None and fig in calc_typed else m.group()
+
+    return _NUMBER_SCAN_RE.sub(_blank, claim_text)
 
 
 def _calc_matches_claim(claim_text: str, referenced_calcs: list[CalcResult]) -> list[CalcResult]:

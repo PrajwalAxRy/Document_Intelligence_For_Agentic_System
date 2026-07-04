@@ -807,3 +807,144 @@ def test_grounding_typed_literals_tag_percent_and_bare_distinctly() -> None:
     assert typed_numeric_literals("dividend of $12") == {TypedFigure(Decimal("12"), "$")}
     # % and bare of the same value are distinct figures.
     assert typed_numeric_literals("12%") != typed_numeric_literals("12")
+
+
+# ── Batch R finding 1: clause-level figure↔label↔period attribution ───────────
+
+
+def test_grounding_metric_swap_within_span_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CRITICAL (batch R finding 1): a lenient judge says YES, and the claim's figure
+    (120) DOES appear somewhere in the cited span, but attached to a DIFFERENT metric.
+    The span bundles two metrics sharing a unit ("Revenue was 120 crore and profit was
+    20 crore in FY23"); the claim swaps the label ("Profit was 120 crore" — profit is
+    really 20). Whole-span set membership admitted it; the clause co-occurrence gate
+    requires the figure and its label ("profit") in ONE clause, so it DROPS."""
+    _mock_complete(monkeypatch, "YES\n0.9")
+    results = [_result("chunk-1", "Revenue was 120 crore and profit was 20 crore in FY23.")]
+    ga = grounding.ground_answer("Profit was 120 crore in FY23. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+def test_grounding_wrong_year_attribution_within_span_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CRITICAL (batch R finding 1): a lenient judge YES; the claim's figure (120)
+    appears in the span but in the WRONG fiscal year. Span: "Revenue was 120 crore in
+    FY22 and 150 crore in FY23"; claim asserts 120 crore in FY23 (120 is the FY22
+    figure). The period-disciplined clause gate DROPS it: the clause carrying 120 names
+    FY22, which conflicts with the claim's FY23."""
+    _mock_complete(monkeypatch, "YES\n0.9")
+    results = [_result("chunk-1", "Revenue was 120 crore in FY22 and 150 crore in FY23.")]
+    ga = grounding.ground_answer("Revenue was 120 crore in FY23. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+def test_grounding_wrong_bare_calendar_year_attribution_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch R "Also": bare calendar years align with FY tokens for period discipline.
+    Span: "Revenue was 120 crore in 2022 and 150 crore in 2023"; claim asserts 120
+    crore in 2023 (120 is the 2022 figure). The clause carrying 120 names 2022, so the
+    period-disciplined clause gate DROPS the mis-attributed figure even though both are
+    bare calendar years."""
+    _mock_complete(monkeypatch, "YES\n0.9")
+    results = [_result("chunk-1", "Revenue was 120 crore in 2022 and 150 crore in 2023.")]
+    ga = grounding.ground_answer("Revenue was 120 crore in 2023. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+def test_grounding_fy_and_bare_year_align_for_faithful_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (batch R "Also"): a bare-calendar-year claim ("in 2023") is FAITHFULLY
+    supported by an FY-token span clause ("in FY23") for the SAME figure — FY23 ≡ 2023.
+    The period axis must not drop this."""
+    _mock_complete(monkeypatch, "YES\n0.9")
+    results = [_result("chunk-1", "Revenue was 120 crore in FY23 and 100 crore in FY22.")]
+    ga = grounding.ground_answer("Revenue was 120 crore in 2023. [chunk-1]", results)
+
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+
+
+def test_grounding_faithful_single_metric_single_period_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (batch R finding 1): a faithful single-metric, single-period claim whose
+    figure+label+period genuinely co-occur in one clause of the span SURVIVES — the
+    clause gate is not refusing all figures, only mis-attributed ones."""
+    _mock_complete(monkeypatch, "YES\n0.9")
+    results = [_result("chunk-1", "Revenue was 120 crore in FY23 and 100 crore in FY22.")]
+    ga = grounding.ground_answer("Revenue was 120 crore in FY23. [chunk-1]", results)
+
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+    assert ga.claims[0].verdict == SupportVerdict.supported
+
+
+# ── Batch R finding 2: calc scale-fidelity (bare calc must not back a scaled claim) ─
+
+
+def test_grounding_calc_bare_value_does_not_back_scaled_claim_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CRITICAL (batch R finding 2): a referenced calc with a BARE value (scale=None)
+    must NOT satisfy a SCALE-qualified claim figure. Claim "Revenue was 120 crore" vs a
+    span "Revenue was 120 lakh" with a referenced calc value=120, scale=None: admitting
+    it hides a 100x crore-vs-lakh error. The scale gate now requires the calc to carry
+    the SAME scale, so it DROPS."""
+    from decimal import Decimal
+
+    from app.models.numeric import CalcResult, Operation
+
+    _mock_complete(monkeypatch, "NO\n0.9")
+    results = [_result("chunk-1", "Revenue was 120 lakh in FY23.")]
+    calc = CalcResult(operation=Operation.expression, value=Decimal("120"), expression="x")
+    ga = grounding.ground_answer(
+        "Revenue was 120 crore in FY23. [chunk-1] [calc-0]",
+        results,
+        calc_results=[calc],
+    )
+    assert ga.abstained is True
+    assert not ga.claims
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+def test_grounding_calc_matching_scale_backs_scaled_claim_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (batch R finding 2): a referenced calc carrying the SAME scale as the
+    claim figure (value=120, scale=crore) backs a "120 crore" claim the span does not
+    state — scale-matched calc provenance is admissible."""
+    from decimal import Decimal
+
+    from app.models.numeric import CalcResult, Operation, Scale
+
+    _mock_complete(monkeypatch, "NO\n0.9")
+    results = [_result("chunk-1", "The consolidated figures are set out in the table.")]
+    calc = CalcResult(
+        operation=Operation.sum,
+        value=Decimal("120"),
+        expression="100+20",
+        scale=Scale.crore,
+    )
+    ga = grounding.ground_answer(
+        "Total revenue was 120 crore. [chunk-1] [calc-0]",
+        results,
+        calc_results=[calc],
+    )
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+    calc_cites = [c for c in ga.claims[0].citations if c.source_class == SourceClass.calculation]
+    assert calc_cites and calc_cites[0].chunk_id == "calc-0"
