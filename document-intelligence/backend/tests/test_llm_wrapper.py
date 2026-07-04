@@ -51,6 +51,46 @@ def test_first_text_block_no_text_returns_empty() -> None:
     assert _first_text_block(None) == ""
 
 
+class _FakeSettings:
+    """A minimal settings stand-in with a bogus provider value.
+
+    Used to prove dispatch fails loudly on an unsupported provider rather than
+    silently routing to OpenAI (no API call is ever made).
+    """
+
+    def __init__(self) -> None:
+        self.llm_provider = "not-a-provider"
+        self.embedding_provider = "not-a-provider"
+
+
+def test_complete_unsupported_provider_raises() -> None:
+    from app.core.llm import complete
+
+    with pytest.raises(ValueError, match="unsupported llm_provider"):
+        complete(
+            messages=[{"role": "user", "content": "hi"}],
+            settings=_FakeSettings(),  # type: ignore[arg-type]
+        )
+
+
+def test_tool_call_unsupported_provider_raises() -> None:
+    from app.core.llm import tool_call
+
+    with pytest.raises(ValueError, match="unsupported llm_provider"):
+        tool_call(
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[],
+            settings=_FakeSettings(),  # type: ignore[arg-type]
+        )
+
+
+def test_embed_unsupported_provider_raises() -> None:
+    from app.core.llm import embed
+
+    with pytest.raises(ValueError, match="unsupported embedding_provider"):
+        embed(["hi"], settings=_FakeSettings())  # type: ignore[arg-type]
+
+
 # ── Integration test (opt-in, requires ANTHROPIC_API_KEY in .env) ─────────────
 
 

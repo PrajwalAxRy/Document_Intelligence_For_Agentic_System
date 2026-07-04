@@ -52,6 +52,12 @@ def test_reranker_can_be_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.reranker_enabled is False
 
 
+def test_reranker_provider_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reranker is selected by name; default is the Cohere adapter."""
+    s = _settings(monkeypatch)
+    assert s.reranker_provider == "cohere"
+
+
 def test_parse_qa_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     s = _settings(monkeypatch)
     # Sane, conservative Parse QA gate defaults (Milestone 1.4).

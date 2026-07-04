@@ -87,6 +87,11 @@ class Settings(BaseSettings):
     cohere_api_key: str = Field(default="", alias="COHERE_API_KEY")
     cohere_rerank_model: str = "rerank-english-v3.0"
     reranker_enabled: bool = True
+    # Selects the reranker implementation by name (swappable seam, parity with
+    # primary_parser / web_search_provider). Default "cohere" = Cohere Rerank 3.5.
+    # An unknown/unimplemented name is refused loudly by resolve_reranker_by_name
+    # rather than silently falling back, so a misconfiguration is caught.
+    reranker_provider: str = "cohere"
 
     # --- Qdrant ---
     qdrant_url: str = "http://localhost:6333"

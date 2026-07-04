@@ -70,14 +70,19 @@ def complete(
             temperature=temperature,
             cfg=cfg,
         )
-    return _openai_complete(
-        messages,
-        system=system,
-        model=model,
-        max_tokens=max_tokens,
-        temperature=temperature,
-        cfg=cfg,
-    )
+    elif cfg.llm_provider == LLMProvider.openai:
+        return _openai_complete(
+            messages,
+            system=system,
+            model=model,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            cfg=cfg,
+        )
+    # Fail-fast on an unrecognized provider rather than silently routing to
+    # OpenAI — a future third provider must be wired explicitly (mirrors the
+    # web-provider fail-loud pattern).
+    raise ValueError(f"unsupported llm_provider {cfg.llm_provider!r}")
 
 
 def _anthropic_complete(
@@ -163,9 +168,12 @@ def tool_call(
         return _anthropic_tool_call(
             messages, tools, system=system, model=model, max_tokens=max_tokens, cfg=cfg
         )
-    return _openai_tool_call(
-        messages, tools, system=system, model=model, max_tokens=max_tokens, cfg=cfg
-    )
+    elif cfg.llm_provider == LLMProvider.openai:
+        return _openai_tool_call(
+            messages, tools, system=system, model=model, max_tokens=max_tokens, cfg=cfg
+        )
+    # Fail-fast on an unrecognized provider rather than silently routing to OpenAI.
+    raise ValueError(f"unsupported llm_provider {cfg.llm_provider!r}")
 
 
 def _anthropic_tool_call(
@@ -253,7 +261,11 @@ def embed(
 
     if cfg.embedding_provider == EmbeddingProvider.openai:
         return _openai_embed(texts, model=model, cfg=cfg)
-    return _voyageai_embed(texts, model=model, cfg=cfg)
+    elif cfg.embedding_provider == EmbeddingProvider.voyageai:
+        return _voyageai_embed(texts, model=model, cfg=cfg)
+    # Fail-fast on an unrecognized embedding provider rather than silently
+    # routing to OpenAI.
+    raise ValueError(f"unsupported embedding_provider {cfg.embedding_provider!r}")
 
 
 def _openai_embed(texts: list[str], *, model: str | None, cfg: Settings) -> list[Embedding]:

@@ -85,5 +85,22 @@ class CohereReranker:
         return reranked
 
 
-def get_default_reranker(settings: Settings | None = None) -> CohereReranker:
-    return CohereReranker(settings=settings)
+def resolve_reranker_by_name(name: str, settings: Settings | None = None) -> Reranker:
+    """Resolve a reranker implementation by config name (swappable seam).
+
+    Parity with the parser / web-provider seams: the implementation is selected
+    by ``reranker_provider`` name. "cohere" returns the Cohere Rerank 3.5 adapter;
+    an unknown/unimplemented name is refused loudly (rather than silently falling
+    back to a default) so a misconfiguration surfaces at wiring time.
+    """
+    if name == "cohere":
+        return CohereReranker(settings=settings)
+    raise ValueError(
+        f"reranker_provider={name!r} is unknown/unimplemented. Configure a "
+        "supported reranker (currently only 'cohere')."
+    )
+
+
+def get_default_reranker(settings: Settings | None = None) -> Reranker:
+    cfg = settings or get_settings()
+    return resolve_reranker_by_name(cfg.reranker_provider, settings=cfg)

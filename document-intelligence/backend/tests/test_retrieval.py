@@ -8,7 +8,12 @@ import pytest
 from app.models.chunks import Chunk, ChunkMetadata, ChunkType
 from app.models.retrieval import SearchResult
 from app.retrieval.expansion import assert_hyde_off, expand_results
-from app.retrieval.reranker import CohereReranker, Reranker
+from app.retrieval.reranker import (
+    CohereReranker,
+    Reranker,
+    get_default_reranker,
+    resolve_reranker_by_name,
+)
 from app.retrieval.rrf import rrf_fuse
 from app.retrieval.sparse import build_bm25_index
 
@@ -279,6 +284,24 @@ def test_cohere_reranker_empty_input() -> None:
     reranker._cfg = MagicMock(cohere_api_key="test", cohere_rerank_model="m")
     out = reranker.rerank("query", [], top_n=5)
     assert out == []
+
+
+def test_resolve_reranker_by_name_cohere() -> None:
+    """The 'cohere' name resolves to the Cohere adapter (default provider)."""
+    cfg = MagicMock(reranker_provider="cohere", cohere_api_key="test", cohere_rerank_model="m")
+    assert isinstance(resolve_reranker_by_name("cohere", cfg), CohereReranker)
+
+
+def test_resolve_reranker_by_name_unknown_raises() -> None:
+    """An unknown/unimplemented reranker name is refused loudly, not silently defaulted."""
+    with pytest.raises(ValueError, match="unknown/unimplemented"):
+        resolve_reranker_by_name("not-a-reranker", MagicMock(reranker_provider="not-a-reranker"))
+
+
+def test_get_default_reranker_routes_through_config() -> None:
+    """get_default_reranker selects by reranker_provider name (default 'cohere')."""
+    cfg = MagicMock(reranker_provider="cohere", cohere_api_key="test", cohere_rerank_model="m")
+    assert isinstance(get_default_reranker(cfg), CohereReranker)
 
 
 # ── Expansion tests ───────────────────────────────────────────────────────────

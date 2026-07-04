@@ -245,11 +245,22 @@ def search_bm25(ctx: ToolContext, *, query: str, top_k: int = 8) -> ToolOutput:
     from app.retrieval.sparse import bm25_search
 
     if ctx.bm25_index is None:
+        # BM25 is co-primary; an absent index is a wiring/infra gap, not evidence
+        # the document lacks the answer. Surface it as degraded (like
+        # search_semantic's backend-failure path) — on the ToolOutput, in the
+        # metrics registry, and at warning — so a masked co-primary outage is
+        # observable, not silently read as a clean not-in-document abstention.
+        get_metrics().record_retrieval_degraded()
+        log.warning("search_bm25_degraded", reason="no bm25 index")
         return ToolOutput(
-            text="BM25 search is unavailable (no sparse index).",
-            provenance_summary="unavailable",
+            text=(
+                "BM25 search is unavailable (no sparse index; retrieval backend "
+                "degraded); this is NOT evidence that the document lacks the answer."
+            ),
+            provenance_summary="degraded",
             ok=False,
             error="no bm25 index",
+            degraded=True,
         )
     results = bm25_search(query, ctx.bm25_index, ctx.chunk_map, top_k=top_k)
     return ToolOutput(

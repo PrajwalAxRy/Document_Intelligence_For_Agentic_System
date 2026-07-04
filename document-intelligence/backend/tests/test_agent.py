@@ -569,6 +569,27 @@ def test_search_semantic_signals_degraded_on_backend_failure(
     assert get_metrics().retrieval_degraded_total == 1
 
 
+def test_search_bm25_signals_degraded_when_index_absent(ctx: ToolContext) -> None:
+    """BM25 is co-primary; an absent index must surface a degraded signal.
+
+    An absent BM25 index is a wiring/infra gap, not evidence the document lacks
+    the answer. It must degrade-don't-crash AND mark ``degraded=True`` and bump
+    the ``retrieval_degraded`` metric, matching ``search_semantic`` so a masked
+    co-primary outage is observable rather than read as a clean abstention.
+    """
+    from app.core.metrics import get_metrics
+
+    get_metrics().reset()
+    ctx.bm25_index = None
+
+    out = tools_mod.search_bm25(ctx, query="revenue")
+
+    assert out.ok is False
+    assert out.degraded is True  # distinct from a clean not-in-doc empty result
+    assert not out.results
+    assert get_metrics().retrieval_degraded_total == 1
+
+
 def test_agent_run_surfaces_retrieval_degraded(
     monkeypatch: pytest.MonkeyPatch, ctx: ToolContext
 ) -> None:
