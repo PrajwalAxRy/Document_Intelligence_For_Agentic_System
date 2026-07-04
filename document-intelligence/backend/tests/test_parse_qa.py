@@ -100,6 +100,45 @@ def _percent_table(entries: list[str], table_id: str = "table-p") -> ParsedTable
     )
 
 
+def _table_with_total_row_and_col(grand_total: str, table_id: str = "table-rc") -> ParsedTable:
+    """A grid with BOTH a labelled Total row and a Total column.
+
+    Layout (headers row 0): Label | Q1 | Q2 | Total
+        A     10  20  30
+        B     30  40  70
+        Total 40  60  <grand_total>
+    The grand-total cell (Total row, Total col) is reconciled ONCE by the row-total
+    pass (40+60). Set ``grand_total="999"`` to corrupt it and prove exactly one
+    issue is emitted (no duplicate from the column-total pass).
+    """
+    cells = [
+        _cell(0, 0, "Label", header=True),
+        _cell(0, 1, "Q1", header=True),
+        _cell(0, 2, "Q2", header=True),
+        _cell(0, 3, "Total", header=True),
+        _cell(1, 0, "A"),
+        _cell(1, 1, "10"),
+        _cell(1, 2, "20"),
+        _cell(1, 3, "30"),
+        _cell(2, 0, "B"),
+        _cell(2, 1, "30"),
+        _cell(2, 2, "40"),
+        _cell(2, 3, "70"),
+        _cell(3, 0, "Total"),
+        _cell(3, 1, "40"),
+        _cell(3, 2, "60"),
+        _cell(3, 3, grand_total),
+    ]
+    return ParsedTable(
+        table_id=table_id,
+        page=1,
+        headers=["Label", "Q1", "Q2", "Total"],
+        rows=4,
+        cols=4,
+        cells=cells,
+    )
+
+
 def _doc_with_table(table: ParsedTable) -> ParsedDocument:
     block = ParsedBlock(
         block_id="block-1",
@@ -149,6 +188,26 @@ def test_corrupted_subtotal_is_caught() -> None:
     # Provenance points at the offending table.
     bad = next(i for i in report.error_issues if i.kind is QAIssueKind.table_reconciliation)
     assert bad.table_id == "table-1" and bad.page == 1
+
+
+def test_total_row_and_total_col_grid_passes_without_duplicate_issue() -> None:
+    """A well-formed grid with BOTH a total row and total column reconciles cleanly
+    (no duplicate pass over the shared grand-total cell)."""
+    report = run_parse_qa(_doc_with_table(_table_with_total_row_and_col("100")))
+    assert report.passed is True
+    assert report.tables[0].checked is True
+    assert not report.error_issues
+
+
+def test_corrupt_grand_total_emits_single_issue_not_duplicate() -> None:
+    """The shared (total row, total col) cell is cross-footed ONCE. A corrupted
+    grand total yields exactly one reconciliation issue, not a duplicated pair."""
+    report = run_parse_qa(_doc_with_table(_table_with_total_row_and_col("999")))
+    recon = report.tables[0]
+    grand_total_issues = [
+        i for i in recon.issues if i.kind is QAIssueKind.table_reconciliation and "999" in i.message
+    ]
+    assert len(grand_total_issues) == 1, [i.message for i in recon.issues]
 
 
 def test_percent_column_summing_to_100_passes() -> None:
@@ -383,6 +442,30 @@ def test_ingest_block_on_fail_marks_needs_review() -> None:
     assert stored.parse_qa_report is not None
     assert stored.parse_qa_report.passed is False
     assert stored.needs_review is True
+    # A hard-failed parse is marked non-indexable so the indexing gate refuses it.
+    assert stored.indexable is False
+
+
+def test_ingest_honors_config_parser_in_real_path() -> None:
+    """ingest_document passes Settings.primary_parser into get_parser (real path).
+
+    Selecting an unimplemented live parser must fail loudly at INGEST — proving the
+    config seam is live in production, not only when a parser is passed in tests.
+    """
+    store = InMemoryDocumentStore()
+    cfg = _hermetic_settings(primary_parser="mistral")
+    with pytest.raises(ParserNotImplementedError, match="mistral"):
+        ingest_document(_SAMPLE_HTML.read_bytes(), "tiger.html", store, settings=cfg)
+
+
+def test_ingest_default_auto_parser_ingests_sample() -> None:
+    """With the default primary_parser='auto', the sample doc ingests cleanly."""
+    store = InMemoryDocumentStore()
+    cfg = _hermetic_settings()  # primary_parser defaults to "auto"
+    assert cfg.primary_parser == "auto"
+    _, stored = ingest_document(_SAMPLE_HTML.read_bytes(), "tiger.html", store, settings=cfg)
+    assert stored.parser == "html"  # auto content-detected HTML
+    assert stored.indexable is True
 
 
 # ── parser resolution ───────────────────────────────────────────────────────────
@@ -413,6 +496,14 @@ def test_get_parser_honors_primary_parser_text() -> None:
 def test_get_parser_auto_detects_without_settings() -> None:
     assert isinstance(get_parser("x.html", b"<html><table></table></html>"), HTMLParser)
     assert isinstance(get_parser("x.txt", b"just words here"), TextParser)
+
+
+def test_get_parser_auto_setting_content_detects() -> None:
+    cfg = _hermetic_settings(primary_parser="auto")
+    assert isinstance(
+        get_parser("x.html", b"<html><table></table></html>", settings=cfg), HTMLParser
+    )
+    assert isinstance(get_parser("x.txt", b"just words here", settings=cfg), TextParser)
 
 
 def test_get_parser_raises_on_unimplemented_live_parser() -> None:

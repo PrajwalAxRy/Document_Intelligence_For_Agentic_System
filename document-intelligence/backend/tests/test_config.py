@@ -69,3 +69,45 @@ def test_judge_panel_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.judge_panel_enabled is True
     # HyDE invariant must remain intact alongside the new judge config.
     assert s.hyde_enabled is False
+
+
+# ── Safety-critical defaults / invariants (docstring claims made true) ──────────
+
+
+def test_auth_enabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    # RHPs are confidential: auth is ON unless explicitly, insecurely disabled.
+    s = _settings(monkeypatch)
+    assert s.auth_enabled is True
+
+
+def test_web_search_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Web facts are a distinct source class and must never silently override docs.
+    s = _settings(monkeypatch)
+    assert s.web_search_enabled is False
+
+
+def test_dev_bypass_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    s = _settings(monkeypatch)
+    assert s.auth_dev_bypass is False
+
+
+def test_dev_bypass_refused_outside_development(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The local-only escape hatch must be refused outside development. Neutering
+    # this guard turns THIS test red (it no longer silently all-greens).
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+    with pytest.raises(ValidationError, match="auth_dev_bypass"):
+        Settings(auth_dev_bypass=True, environment="production", _env_file=None)  # type: ignore[call-arg]
+
+
+def test_dev_bypass_allowed_in_development(monkeypatch: pytest.MonkeyPatch) -> None:
+    # It IS permitted in development (the one place it exists for).
+    s = _settings(monkeypatch, AUTH_DEV_BYPASS="true", ENVIRONMENT="development")
+    assert s.auth_dev_bypass is True
+    assert s.environment == "development"
+
+
+def test_primary_parser_default_is_auto(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Default flips to an implemented, offline value ("auto" = content detection).
+    # It flips to "mistral" only once the live OCR adapter lands.
+    s = _settings(monkeypatch)
+    assert s.primary_parser == "auto"

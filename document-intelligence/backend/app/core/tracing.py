@@ -99,6 +99,10 @@ class RequestTrace(BaseModel):
     abstained: bool = False
     flagged_numeric_count: int = 0
     budget_exceeded: bool = False
+    # True when a retrieval tool degraded (Qdrant/BM25 outage) during the run. An
+    # abstention with this set is a degraded outcome, NOT a confident not-in-doc
+    # answer — the distinction must survive into the auditable trace.
+    retrieval_degraded: bool = False
 
     # The pinned models/parser/prompt/app version behind the answer (Milestone
     # 7.5). Recording it on the trace makes the reproducibility stamp part of the
@@ -144,6 +148,7 @@ class RequestTrace(BaseModel):
             "abstained": self.abstained,
             "flagged_numeric_count": self.flagged_numeric_count,
             "budget_exceeded": self.budget_exceeded,
+            "retrieval_degraded": self.retrieval_degraded,
             "prompt_version": (
                 scrub(self.version_manifest.prompt_version) if self.version_manifest else None
             ),
@@ -249,6 +254,7 @@ def trace_from_agent_answer(
     trace.abstained = answer.abstained
     trace.flagged_numeric_count = count_flagged_numerics(answer)
     trace.budget_exceeded = answer.budget_exceeded
+    trace.retrieval_degraded = answer.retrieval_degraded
     trace.version_manifest = answer.version_manifest
     trace.tokens_in = tokens_in
     trace.tokens_out = tokens_out

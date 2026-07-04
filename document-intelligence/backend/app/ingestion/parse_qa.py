@@ -306,9 +306,13 @@ def _reconcile_table(table: ParsedTable) -> TableReconciliation:
                 issues.append(issue)
 
     # Column totals: for each labelled total column, sum component columns per row
-    # and cross-foot against the total column's cell.
+    # and cross-foot against the total column's cell. Labelled TOTAL rows are
+    # excluded here: their (total-row, total-column) cell is already cross-footed by
+    # the row-total loop above, so reconciling it again would emit a duplicate issue.
     for total_col in total_cols:
         for row in _data_rows(table):
+            if row in total_rows:
+                continue
             total_cell = table.get_cell(row, total_col)
             if total_cell is None or total_cell.numeric_value is None:
                 continue

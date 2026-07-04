@@ -371,3 +371,62 @@ def test_security_no_secret_or_raw_text_in_audit_or_trace_logs(
     raw_snippet = blocks[0].text[:40].strip() if blocks else ""
     if raw_snippet:
         assert raw_snippet not in blob
+
+
+# ── Dev-bypass is DEVELOPMENT-ONLY (defense-in-depth at the auth boundary) ─────────
+
+
+class _FakeSettings:
+    """Minimal settings stand-in so we can force the (invalid) prod+bypass combo
+    the config validator would normally refuse — proving the auth boundary itself
+    fails closed, not merely the config validator."""
+
+    def __init__(self, *, auth_enabled: bool, auth_dev_bypass: bool, environment: str) -> None:
+        self.auth_enabled = auth_enabled
+        self.auth_dev_bypass = auth_dev_bypass
+        self.environment = environment
+
+
+def _no_auth_request() -> object:
+    from starlette.requests import Request
+
+    scope = {
+        "type": "http",
+        "headers": [],  # no Authorization header
+        "method": "GET",
+        "path": "/documents/x/summary",
+        "query_string": b"",
+    }
+    return Request(scope)  # type: ignore[arg-type]
+
+
+def test_dev_bypass_grants_admin_only_in_development(
+    audit: InMemoryAuditStore,
+) -> None:
+    from app.api.security import get_current_principal
+
+    principal = get_current_principal(
+        _no_auth_request(),  # type: ignore[arg-type]
+        _StubProvider(),  # type: ignore[arg-type]
+        audit,
+        _FakeSettings(auth_enabled=True, auth_dev_bypass=True, environment="development"),  # type: ignore[arg-type]
+    )
+    assert principal.is_admin
+
+
+def test_dev_bypass_refused_outside_development_at_auth_boundary(
+    audit: InMemoryAuditStore,
+) -> None:
+    # Even with the bypass flag set, a non-development environment must NOT resolve
+    # a missing credential to admin — it fails closed with 401.
+    from app.api.errors import APIError
+    from app.api.security import get_current_principal
+
+    with pytest.raises(APIError) as exc:
+        get_current_principal(
+            _no_auth_request(),  # type: ignore[arg-type]
+            _StubProvider(),  # type: ignore[arg-type]
+            audit,
+            _FakeSettings(auth_enabled=True, auth_dev_bypass=True, environment="production"),  # type: ignore[arg-type]
+        )
+    assert exc.value.status_code == 401

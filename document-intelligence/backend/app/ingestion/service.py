@@ -96,7 +96,11 @@ def ingest_document(
     # this guarantees a new version starts with a clean retrieval cache scope).
     invalidate_doc_version(doc_version)
 
-    chosen = parser or get_parser(filename, raw)
+    # Honor Settings.primary_parser in the REAL path (not only when a parser is
+    # passed in tests): "auto" content-detects, "html"/"text" force a parser, and a
+    # live-OCR key ("mistral"/"docling") raises ParserNotImplementedError until its
+    # adapter lands — so config selection is live in production.
+    chosen = parser or get_parser(filename, raw, settings=cfg)
     # Content-addressed parse cache (Milestone 7.2): keyed by (parser, content
     # hash). Identical bytes + same parser reuse the parsed artifact without a
     # re-parse (belt-and-braces alongside the store-level idempotency, and the
@@ -120,6 +124,11 @@ def ingest_document(
     # is conservative: it never silently indexes a hard-failed parse.
     hard_block = (not qa_report.passed) and cfg.parse_qa_block_on_fail
     needs_review = hard_block or qa_report.needs_review
+    # HARD gate: a version that hard-failed under the block-on-fail policy is NOT
+    # indexable. The indexing entrypoint refuses it (guard_indexable), so the gate
+    # actually blocks indexing rather than blocking only by accident. Warnings
+    # (needs_review without a hard fail) do NOT block indexing.
+    indexable = not hard_block
 
     stored = StoredDocument(
         doc_id=doc_id,
@@ -131,10 +140,12 @@ def ingest_document(
         parsed=parsed,
         parse_qa_report=qa_report,
         needs_review=needs_review,
+        indexable=indexable,
         metadata={
             "content_sha256": hashlib.sha256(raw).hexdigest(),
             "parse_qa_passed": str(qa_report.passed),
             "parse_qa_needs_review": str(needs_review),
+            "indexable": str(indexable),
         },
     )
     store.put(stored)

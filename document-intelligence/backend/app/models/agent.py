@@ -54,6 +54,12 @@ class AgentAnswer(BaseModel):
     produced the turn (Milestone 7.5), making every answer reproducible and
     auditable. It defaults to the current release manifest so any construction site
     carries it without extra wiring.
+
+    ``retrieval_degraded`` is True when any retrieval tool call in the run hit an
+    infra OUTAGE (Qdrant/BM25 unreachable) and degraded to an empty result. It
+    disambiguates an abstention forced by a broken backend from a confident
+    not-in-document answer: an abstention with ``retrieval_degraded=True`` means
+    "retrieval could not run", NOT "the document lacks the answer".
     """
 
     question: str
@@ -64,6 +70,7 @@ class AgentAnswer(BaseModel):
     abstained: bool = False
     tool_calls_used: int = 0
     budget_exceeded: bool = False
+    retrieval_degraded: bool = False
     version_manifest: VersionManifest = Field(default_factory=build_version_manifest)
 
     @property

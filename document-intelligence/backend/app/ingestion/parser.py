@@ -424,10 +424,16 @@ def _is_html(filename: str, raw: bytes) -> bool:
 
 # Parsers that actually ship today, registered under real keys so parser
 # selection can honor ``Settings.primary_parser`` / ``Settings.fallback_parser``.
+# ``"html"`` / ``"text"`` FORCE that specific parser regardless of content.
 _OFFLINE_PARSERS: dict[str, type[Parser]] = {
     "html": HTMLParser,
     "text": TextParser,
 }
+
+# The content-detection sentinel: "auto" selects HTMLParser vs TextParser from the
+# bytes/filename (the default offline ingest behavior). It is a real, shipping
+# selection — not an unimplemented live parser — so config may name it explicitly.
+_AUTO_PARSER_KEY = "auto"
 
 # Live-OCR parsers named in config but NOT yet implemented (blocked on API keys
 # and the Milestone 1.2/1.3 bake-off). Selecting one must fail loudly rather than
@@ -468,14 +474,14 @@ def get_parser(filename: str, raw: bytes, *, settings: object | None = None) -> 
 
     Resolution order:
 
-    1. If ``settings`` is provided and its ``primary_parser`` names a *shipping*
-       offline parser (``html`` / ``text``), honor that explicit config choice.
-    2. If ``settings.primary_parser`` names an unimplemented live parser
-       (``mistral`` / ``docling``), raise :class:`ParserNotImplementedError` — a
-       clear error, not a silent wrong parser.
-    3. Otherwise (no settings, or settings that leave selection open) fall back to
-       content-based auto-detection: HTML parser for HTML-looking inputs, else the
-       text parser. This is the default offline ingest path.
+    1. If ``settings`` is provided and its ``primary_parser`` is ``"auto"`` (the
+       default), use content-based auto-detection (HTML vs text).
+    2. If it names a *shipping* offline parser (``html`` / ``text``), FORCE that
+       explicit config choice.
+    3. If it names an unimplemented live parser (``mistral`` / ``docling``), raise
+       :class:`ParserNotImplementedError` — a clear error, not a silent wrong
+       parser. (An entirely unknown key raises ``ValueError``.)
+    4. If ``settings`` is not provided, fall back to content-based auto-detection.
 
     The ``settings`` seam is where the live-OCR adapters slot in once implemented,
     without touching callers.
@@ -484,15 +490,17 @@ def get_parser(filename: str, raw: bytes, *, settings: object | None = None) -> 
         primary = getattr(settings, "primary_parser", None)
         if isinstance(primary, str) and primary.strip():
             key = primary.strip().lower()
-            if key in _OFFLINE_PARSERS:
-                return resolve_parser_by_name(key)
-            if key in _UNIMPLEMENTED_PARSERS:
-                # Explicit live-parser selection: fail loudly rather than silently
-                # auto-detecting a different parser.
-                return resolve_parser_by_name(key)
-            # Unknown key: surface a clear error too.
+            if key == _AUTO_PARSER_KEY:
+                return _auto_detect(filename, raw)
+            # Offline / live / unknown keys all route through resolve_parser_by_name,
+            # which forces the named parser or raises the appropriate loud error.
             return resolve_parser_by_name(key)
 
+    return _auto_detect(filename, raw)
+
+
+def _auto_detect(filename: str, raw: bytes) -> Parser:
+    """Content-based parser selection: HTML parser for HTML-looking inputs, else text."""
     if _is_html(filename, raw):
         return HTMLParser()
     return TextParser()

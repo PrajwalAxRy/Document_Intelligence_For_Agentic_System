@@ -164,6 +164,89 @@ def test_index_chunks_upserts_when_empty() -> None:
     mock_client.upsert.assert_called()
 
 
+# ── Parse-QA gate enforcement on the ingest→index path ─────────────────────────
+
+
+def _stored(indexable: bool) -> object:
+    """A minimal StoredDocument stand-in carrying only the indexing-gate fields."""
+    from app.models.document import ParsedDocument, ParsedPage
+
+    parsed = ParsedDocument(
+        doc_id="doc-001",
+        doc_version="v1",
+        parser="html",
+        filename="d.html",
+        total_pages=1,
+        pages=[ParsedPage(page_number=1, blocks=[], tables=[])],
+    )
+    from app.ingestion.store import StoredDocument
+
+    return StoredDocument(
+        doc_id="doc-001",
+        doc_version="v1",
+        filename="d.html",
+        parser="html",
+        total_pages=1,
+        raw=b"<html></html>",
+        parsed=parsed,
+        indexable=indexable,
+    )
+
+
+def test_guard_indexable_refuses_blocked_version() -> None:
+    from app.indexing.qdrant import ParseGateBlockedError, guard_indexable
+
+    with pytest.raises(ParseGateBlockedError):
+        guard_indexable(_stored(indexable=False))  # type: ignore[arg-type]
+
+
+def test_guard_indexable_allows_clean_version() -> None:
+    from app.indexing.qdrant import guard_indexable
+
+    guard_indexable(_stored(indexable=True))  # type: ignore[arg-type]  # no raise
+
+
+def test_index_chunks_refuses_parse_gate_blocked_version() -> None:
+    """A hard-failed parse cannot be indexed: index_chunks raises BEFORE any upsert."""
+    from app.indexing.qdrant import ParseGateBlockedError, index_chunks
+
+    chunks = [_make_chunk("c1"), _make_chunk("c2")]
+    with (
+        patch("app.indexing.qdrant.get_client") as mock_get_client,
+        patch("app.indexing.qdrant.embed_chunks", return_value=[[0.1]] * 2),
+    ):
+        mock_client = MagicMock()
+        mock_get_client.return_value = mock_client
+        with pytest.raises(ParseGateBlockedError):
+            index_chunks(chunks, stored=_stored(indexable=False))  # type: ignore[arg-type]
+    # Nothing touched the vector store: no client acquisition, no upsert.
+    mock_get_client.assert_not_called()
+    mock_client.upsert.assert_not_called()
+
+
+def test_index_chunks_indexes_clean_version() -> None:
+    """A clean parse (indexable=True) indexes normally through the same entrypoint."""
+    from app.indexing.qdrant import index_chunks
+
+    chunks = [_make_chunk("c1"), _make_chunk("c2")]
+    with (
+        patch("app.indexing.qdrant.get_client") as mock_get_client,
+        patch("app.indexing.qdrant.embed_chunks", return_value=[[0.1, 0.2]] * 2),
+    ):
+        mock_cfg = MagicMock()
+        mock_cfg.qdrant_collection = "rhp_chunks"
+        mock_cfg.qdrant_api_key = ""
+        mock_client = MagicMock()
+        mock_get_client.return_value = mock_client
+        mock_client.get_collections.return_value = MagicMock(collections=[])
+        mock_client.count.return_value = MagicMock(count=0)
+
+        result = index_chunks(chunks, stored=_stored(indexable=True), settings=mock_cfg)  # type: ignore[arg-type]
+
+    assert result == 2
+    mock_client.upsert.assert_called()
+
+
 # ── Integration test (requires live Qdrant) ───────────────────────────────────
 
 

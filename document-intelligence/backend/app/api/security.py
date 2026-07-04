@@ -205,7 +205,12 @@ def get_current_principal(
     token = _extract_bearer(request)
 
     if token is None:
-        if settings.auth_dev_bypass:
+        # Dev bypass is DEVELOPMENT-ONLY. The config validator already refuses to
+        # construct such a Settings outside development; this is defense-in-depth at
+        # the auth boundary so the bypass can never grant admin in a non-dev
+        # environment even if a Settings object were somehow constructed with both
+        # set. Fail closed.
+        if settings.auth_dev_bypass and settings.environment == "development":
             return _DEV_ADMIN
         _audit_auth_failure(audit, request, reason="missing_credential")
         raise APIError(401, "unauthorized", "Missing bearer credential.")

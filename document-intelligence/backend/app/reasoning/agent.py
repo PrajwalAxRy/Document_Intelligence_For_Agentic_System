@@ -252,6 +252,7 @@ def run_agent(
     trace: list[ToolCallRecord] = []
     tool_calls_used = 0
     budget_exceeded = False
+    retrieval_degraded = False
     final_text: str | None = None
 
     for iteration in range(max_iterations):
@@ -295,6 +296,10 @@ def run_agent(
 
         doc_results.extend(output.results)
         web_results.extend(output.web_results)
+        # A degraded retrieval tool call (infra outage) taints the whole run: an
+        # abstention that follows must be reported as degraded, not confident.
+        if output.degraded:
+            retrieval_degraded = True
         calc_markers = _collect_calc(output, calc_results)
 
         # Append the model's own tool-call turn and our result so the transcript
@@ -321,6 +326,7 @@ def run_agent(
         tool_calls_used=tool_calls_used,
         budget_exceeded=budget_exceeded,
         abstained=grounded.abstained,
+        retrieval_degraded=retrieval_degraded,
         doc_citations=sum(1 for c in citations if c.source_class == SourceClass.document),
         web_citations=sum(1 for c in citations if c.source_class == SourceClass.web),
         calc_citations=sum(1 for c in citations if c.source_class == SourceClass.calculation),
@@ -335,6 +341,7 @@ def run_agent(
         abstained=grounded.abstained,
         tool_calls_used=tool_calls_used,
         budget_exceeded=budget_exceeded,
+        retrieval_degraded=retrieval_degraded,
         # Stamp the pinned models/parser/prompt/app version behind THIS turn from
         # the same settings the loop ran under, so the answer is reproducible.
         version_manifest=build_version_manifest(cfg),

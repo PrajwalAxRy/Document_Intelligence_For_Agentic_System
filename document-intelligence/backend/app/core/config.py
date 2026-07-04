@@ -6,10 +6,13 @@ knobs, caching, security/auth, and feature flags) live on one Pydantic-settings
 :func:`get_settings`. A ``model_validator`` enforces cross-field invariants
 (required provider key present; the dev auth bypass refused outside development).
 
-Feature-flag defaults are safety-critical and asserted by the config tests:
-``hyde_enabled`` is OFF by default (HyDE fabricates numbers on financial docs),
-``web_search_enabled`` is OFF (web facts are a distinct source class, never a
-silent override), and ``auth_enabled`` is ON (RHPs are confidential).
+Feature-flag defaults are safety-critical and asserted by the config tests
+(``backend/tests/test_config.py``): ``hyde_enabled`` is OFF by default (HyDE
+fabricates numbers on financial docs), ``web_search_enabled`` is OFF (web facts
+are a distinct source class, never a silent override), ``auth_enabled`` is ON
+(RHPs are confidential), and the dev auth bypass (``auth_dev_bypass``) is refused
+by the ``model_validator`` outside a development environment — each of these is
+covered by an explicit test so neutering a guard turns the suite red, not green.
 """
 
 from __future__ import annotations
@@ -50,7 +53,14 @@ class Settings(BaseSettings):
     # --- OCR / Parsing ---
     mistral_api_key: str = Field(default="", alias="MISTRAL_API_KEY")
     mistral_ocr_model: str = "mistral-ocr-4-0"
-    primary_parser: str = "mistral"
+    # Selects the parser honored by app.ingestion.parser.get_parser in the REAL
+    # ingest path. Default "auto" = content-based detection (HTML vs text), which
+    # is the parser that actually ships today; explicit "html"/"text" force a
+    # parser. The live-OCR keys ("mistral"/"docling") are recognized but raise
+    # ParserNotImplementedError until their adapters land — a loud error, never a
+    # silent wrong parser. This default FLIPS to "mistral" once the live OCR
+    # adapter is implemented (Milestones 1.2/1.3).
+    primary_parser: str = "auto"
     fallback_parser: str = "docling"
 
     # --- Parse QA gate (Milestone 1.4) ---

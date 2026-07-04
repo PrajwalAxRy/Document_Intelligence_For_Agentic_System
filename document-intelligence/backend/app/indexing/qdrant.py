@@ -17,9 +17,46 @@ from qdrant_client.models import (
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
 from app.indexing.pipeline import embed_chunks
+from app.ingestion.store import StoredDocument
 from app.models.chunks import Chunk
 
 log = get_logger(__name__)
+
+
+class ParseGateBlockedError(RuntimeError):
+    """Raised when indexing is attempted for a version the Parse QA gate blocked.
+
+    The mandatory Parse QA gate (Milestone 1.4) marks a hard-failed version
+    ``indexable=False`` at ingest. This is the ENFORCEMENT: the indexing entrypoint
+    refuses such a version so a mis-parse (arithmetic contradiction / zero
+    coverage) can never reach the vector store. A wrong number from a mis-parsed
+    cell is worse than "I don't know".
+    """
+
+
+def guard_indexable(stored: StoredDocument) -> None:
+    """Refuse to index a version the Parse QA gate hard-failed (``indexable=False``).
+
+    Called by the indexing entrypoint before any embedding/upsert. Raising here is
+    the hard ingest→index guard that makes the Parse QA gate actually block
+    indexing, rather than blocking only by accident.
+    """
+    if not stored.indexable:
+        report = stored.parse_qa_report
+        errors = len(report.error_issues) if report is not None else 0
+        log.warning(
+            "index_refused_parse_gate",
+            doc_id=stored.doc_id,
+            doc_version=stored.doc_version,
+            errors=errors,
+        )
+        raise ParseGateBlockedError(
+            f"Refusing to index doc_version={stored.doc_version!r}: the Parse QA gate "
+            f"hard-failed ({errors} error issue(s)) and the version is marked "
+            "indexable=False under parse_qa_block_on_fail. Resolve the parse (or "
+            "disable the block policy) before indexing."
+        )
+
 
 # Embedding dimension for text-embedding-3-large (OpenAI) and voyage-finance-2.
 # If you switch models, update this constant and recreate the collection.
@@ -94,6 +131,7 @@ def _chunk_to_payload(chunk: Chunk) -> dict[str, Any]:
 def index_chunks(
     chunks: list[Chunk],
     *,
+    stored: StoredDocument | None = None,
     settings: Settings | None = None,
     batch_size: int = 100,
     vector_dim: int = _VECTOR_DIM,
@@ -101,9 +139,18 @@ def index_chunks(
     """Embed and upsert chunks into Qdrant.  Returns total points upserted.
 
     Idempotent: if all chunks for a doc_version are already indexed, skips upsert.
+
+    When ``stored`` is supplied it is passed through the mandatory Parse QA gate
+    (:func:`guard_indexable`) BEFORE any embedding/upsert: a version the gate
+    hard-failed (``indexable=False``) raises :class:`ParseGateBlockedError` and
+    nothing is indexed. Callers on the real ingest→index path must supply
+    ``stored`` so the gate is enforced, not honored by accident.
     """
     if not chunks:
         return 0
+
+    if stored is not None:
+        guard_indexable(stored)
 
     cfg = settings or get_settings()
     client = get_client(cfg)

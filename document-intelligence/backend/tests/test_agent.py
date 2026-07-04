@@ -565,6 +565,39 @@ def test_search_semantic_signals_degraded_on_backend_failure(
     assert get_metrics().retrieval_degraded_total == 1
 
 
+def test_agent_run_surfaces_retrieval_degraded(
+    monkeypatch: pytest.MonkeyPatch, ctx: ToolContext
+) -> None:
+    """A degraded search during a run marks the AgentAnswer AND its trace degraded.
+
+    An abstention forced by a Qdrant outage must be distinguishable from a
+    confident not-in-document abstention — the degraded signal propagates from the
+    tool to the answer and into the auditable request trace.
+    """
+    from app.core.tracing import RequestTrace, trace_from_agent_answer
+    from app.retrieval import dense as dense_mod
+
+    def boom(*_args: object, **_kwargs: object) -> list:  # type: ignore[type-arg]
+        raise RuntimeError("qdrant unreachable")
+
+    monkeypatch.setattr(dense_mod, "dense_search", boom)
+    # The model runs a semantic search (which degrades), then abstains.
+    script = [
+        {"tool_name": "search_semantic", "arguments": {"query": "revenue"}, "raw": None},
+        "I don't know based on the document.",
+    ]
+    _script_tool_call(monkeypatch, script)
+
+    answer = agent.run_agent("What is the revenue?", ctx)
+
+    assert answer.retrieval_degraded is True
+    assert answer.abstained is True  # abstained, but NOT a confident abstention
+
+    trace = trace_from_agent_answer(RequestTrace(endpoint="/chat"), answer)
+    assert trace.retrieval_degraded is True
+    assert trace.log_fields()["retrieval_degraded"] is True
+
+
 # ── Web-search provider: fail-fast when enabled + misconfigured ────────────────
 
 

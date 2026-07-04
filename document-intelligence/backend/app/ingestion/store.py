@@ -35,6 +35,14 @@ class StoredDocument:
     attached at ingest before indexing. ``needs_review`` mirrors the report's
     disposition (gate failure and/or any flagged page) as a top-level flag so
     downstream stages / the review queue can gate on it without re-deriving it.
+
+    ``indexable`` is the HARD ingest→index gate: it is ``False`` when the Parse QA
+    gate hard-failed under the block-on-fail policy, and the indexing entrypoint
+    (:func:`app.indexing.qdrant.guard_indexable`) REFUSES to index chunks from a
+    version so marked. This is what makes the gate actually block indexing rather
+    than block only by accident. ``needs_review`` (warnings) does NOT clear
+    ``indexable``: a page flagged for human review is still indexable; only a hard
+    gate failure is not.
     """
 
     doc_id: str
@@ -46,6 +54,7 @@ class StoredDocument:
     parsed: ParsedDocument
     parse_qa_report: ParseQAReport | None = None
     needs_review: bool = False
+    indexable: bool = True
     summary_store: HierarchicalSummaryStore | None = None
     executive_summary: ExecutiveSummary | None = None
     metadata: dict[str, str] = field(default_factory=dict)
