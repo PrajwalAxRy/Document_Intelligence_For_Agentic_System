@@ -222,6 +222,63 @@ def test_percent_column_not_100_fails() -> None:
     assert any(i.kind is QAIssueKind.percent_column for i in report.error_issues)
 
 
+def _pct_like_table(header: str, entries: list[str], table_id: str = "table-pl") -> ParsedTable:
+    """A 2-col table whose second column carries ``header`` and ``entries``.
+
+    Used to distinguish a percent-of-total SHARE column (should sum to ~100) from a
+    per-row RATE column (Growth %, Margin %, …) that must NOT be cross-footed.
+    """
+    cells = [
+        _cell(0, 0, "Segment", header=True),
+        _cell(0, 1, header, header=True),
+    ]
+    for i, val in enumerate(entries, start=1):
+        cells.append(_cell(i, 0, f"Seg {i}"))
+        cells.append(_cell(i, 1, val))
+    return ParsedTable(
+        table_id=table_id,
+        page=1,
+        headers=["Segment", header],
+        rows=len(entries) + 1,
+        cols=2,
+        cells=cells,
+    )
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["Growth %", "YoY %", "Margin %", "Change %", "CAGR %", "%", "Percentage"],
+)
+def test_rate_percent_column_does_not_fail_gate(header: str) -> None:
+    """A per-row rate column that does NOT sum to 100 must NOT block the gate.
+
+    This is the false positive being fixed: "Growth %" and friends are not shares
+    of a total, so the parse must PASS and the column must not be treated as a
+    percent-of-total column at all.
+    """
+    report = run_parse_qa(_doc_with_table(_pct_like_table(header, ["12", "45", "8"])))
+    assert report.passed is True
+    assert not any(i.kind is QAIssueKind.percent_column for i in report.issues)
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["% of total shareholding", "% holding", "Ownership share", "Proportion of total"],
+)
+def test_share_percent_column_not_100_fails(header: str) -> None:
+    """A genuine share-of-total column that does not sum to ~100 DOES fail."""
+    report = run_parse_qa(_doc_with_table(_pct_like_table(header, ["25", "25", "30"])))
+    assert report.passed is False
+    assert any(i.kind is QAIssueKind.percent_column for i in report.error_issues)
+
+
+def test_share_percent_column_summing_to_100_passes() -> None:
+    report = run_parse_qa(
+        _doc_with_table(_pct_like_table("% of total holding", ["25", "25", "50"]))
+    )
+    assert report.passed is True
+
+
 def test_table_without_totals_is_not_checked_and_passes() -> None:
     table = ParsedTable(
         table_id="table-x",

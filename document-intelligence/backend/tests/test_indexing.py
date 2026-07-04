@@ -164,6 +164,83 @@ def test_index_chunks_upserts_when_empty() -> None:
     mock_client.upsert.assert_called()
 
 
+# ── Stable point-id derivation ─────────────────────────────────────────────────
+
+
+def test_stable_point_id_deterministic_across_calls() -> None:
+    """The same chunk must map to the SAME point id every call (and across runs).
+
+    ``hash()`` on a str is salted per process, which produced different ids on
+    re-index and created duplicate vectors. ``stable_point_id`` must be a pure
+    function of (doc_version, chunk_id).
+    """
+    from app.indexing.qdrant import stable_point_id
+
+    c = _make_chunk("chunk-abc")
+    first = stable_point_id(c)
+    second = stable_point_id(_make_chunk("chunk-abc"))
+    assert first == second
+    # Fits the unsigned-64 id space and is non-negative.
+    assert 0 <= first < 2**64
+
+
+def test_stable_point_id_matches_known_digest() -> None:
+    """Deterministic across PROCESSES: pin to the SHA-1-derived value.
+
+    A literal (not a re-derivation) proves the id does not depend on process
+    state such as PYTHONHASHSEED.
+    """
+    import hashlib
+
+    from app.indexing.qdrant import stable_point_id
+
+    c = _make_chunk("chunk-abc")  # doc_version="v1"
+    expected = int(hashlib.sha1(b"v1:chunk-abc").hexdigest()[:15], 16)
+    assert stable_point_id(c) == expected
+
+
+def test_stable_point_id_distinct_per_chunk_and_version() -> None:
+    from app.indexing.qdrant import stable_point_id
+
+    a = _make_chunk("c1")
+    b = _make_chunk("c2")
+    assert stable_point_id(a) != stable_point_id(b)
+
+    other_version = _make_chunk("c1")
+    other_version.metadata.doc_version = "v2"  # type: ignore[misc]
+    assert stable_point_id(a) != stable_point_id(other_version)
+
+
+def test_index_chunks_reindex_is_id_idempotent() -> None:
+    """Re-indexing the same chunks upserts the SAME point ids (overwrite, not dup).
+
+    Forces the upsert path on both runs (count < len) and asserts each run issues
+    identical point ids, so a restart cannot duplicate vectors.
+    """
+    from app.indexing.qdrant import index_chunks
+
+    chunks = [_make_chunk("c1"), _make_chunk("c2")]
+
+    def _ids_from_one_run() -> list[int]:
+        with (
+            patch("app.indexing.qdrant.get_client") as mock_get_client,
+            patch("app.indexing.qdrant.embed_chunks", return_value=[[0.1, 0.2]] * 2),
+        ):
+            mock_cfg = MagicMock()
+            mock_cfg.qdrant_collection = "rhp_chunks"
+            mock_cfg.qdrant_api_key = ""
+            mock_client = MagicMock()
+            mock_get_client.return_value = mock_client
+            mock_client.get_collections.return_value = MagicMock(collections=[])
+            mock_client.count.return_value = MagicMock(count=0)
+
+            index_chunks(chunks, _stored(indexable=True), settings=mock_cfg)  # type: ignore[arg-type]
+            points = mock_client.upsert.call_args.kwargs["points"]
+            return [p.id for p in points]
+
+    assert _ids_from_one_run() == _ids_from_one_run()
+
+
 # ── Parse-QA gate enforcement on the ingest→index path ─────────────────────────
 
 

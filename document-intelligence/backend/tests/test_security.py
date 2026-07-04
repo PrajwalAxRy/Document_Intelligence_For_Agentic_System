@@ -468,3 +468,85 @@ def test_auth_disabled_refused_outside_development_at_auth_boundary(
             _FakeSettings(auth_enabled=False, auth_dev_bypass=False, environment="production"),  # type: ignore[arg-type]
         )
     assert exc.value.status_code == 401
+
+
+# ── ScopedDocumentStore works with ANY conforming store (not just in-memory) ──────
+
+
+class _FakeAltStore:
+    """A minimal alternate :class:`DocumentStore` (the swappable-store claim).
+
+    Deliberately NOT an ``InMemoryDocumentStore`` and exposing no ``_by_version``:
+    it implements only the protocol, so ``ScopedDocumentStore.iter_scoped`` must
+    enumerate via ``iter_all`` (the contract method) and never by type-sniffing or
+    reaching into private state. Backed by a differently-named attribute to make
+    private-attr coupling impossible.
+    """
+
+    def __init__(self, docs: list[StoredDocument]) -> None:
+        self._records = {d.doc_version: d for d in docs}
+
+    def get_by_version(self, doc_version: str) -> StoredDocument | None:
+        return self._records.get(doc_version)
+
+    def get_latest(self, doc_id: str) -> StoredDocument | None:
+        matches = [d for d in self._records.values() if d.doc_id == doc_id]
+        return matches[-1] if matches else None
+
+    def put(self, stored: StoredDocument) -> None:
+        self._records[stored.doc_version] = stored
+
+    def exists(self, doc_version: str) -> bool:
+        return doc_version in self._records
+
+    def iter_all(self) -> list[StoredDocument]:
+        return list(self._records.values())
+
+
+def _alt_stored(doc_id: str, doc_version: str) -> StoredDocument:
+    _, base = ingest_document(_SAMPLE_HTML.read_bytes(), "tiger.html", InMemoryDocumentStore())
+    return StoredDocument(
+        doc_id=doc_id,
+        doc_version=doc_version,
+        filename=base.filename,
+        parser=base.parser,
+        total_pages=base.total_pages,
+        raw=base.raw,
+        parsed=base.parsed,
+    )
+
+
+def test_alt_store_conforms_to_protocol() -> None:
+    """The fake alternate store satisfies the runtime-checkable DocumentStore."""
+    from app.ingestion.store import DocumentStore
+
+    assert isinstance(_FakeAltStore([]), DocumentStore)
+
+
+def test_scoped_iter_scoped_works_with_non_inmemory_store() -> None:
+    """iter_scoped must enumerate a NON-in-memory store, filtered to scope.
+
+    The prior implementation type-sniffed ``InMemoryDocumentStore`` and silently
+    returned ``[]`` for any other store, 404-ing every citation for non-admins on
+    a swapped store. It must now return the in-scope docs via the protocol method.
+    """
+    from app.api.security import ScopedDocumentStore
+
+    alpha = _alt_stored("doc-alpha", "va")
+    beta = _alt_stored("doc-beta", "vb")
+    store = _FakeAltStore([alpha, beta])
+
+    scoped_alice = ScopedDocumentStore(store, _ALICE)  # scope: doc-alpha
+    result = scoped_alice.iter_scoped()
+    assert [s.doc_id for s in result] == ["doc-alpha"]
+
+    scoped_bob = ScopedDocumentStore(store, _BOB)  # scope: doc-beta
+    assert [s.doc_id for s in scoped_bob.iter_scoped()] == ["doc-beta"]
+
+    admin = Principal(
+        principal_id="admin",
+        roles=frozenset({"admin"}),
+        allowed_doc_ids=frozenset({"*"}),
+    )
+    scoped_admin = ScopedDocumentStore(store, admin)
+    assert {s.doc_id for s in scoped_admin.iter_scoped()} == {"doc-alpha", "doc-beta"}

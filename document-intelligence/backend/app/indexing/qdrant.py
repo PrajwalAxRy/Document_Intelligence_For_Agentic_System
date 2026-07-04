@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 from qdrant_client import QdrantClient
@@ -103,6 +104,26 @@ def count_by_doc_version(
     return result.count
 
 
+def stable_point_id(chunk: Chunk) -> int:
+    """Derive a STABLE, collision-resistant Qdrant point id from a chunk.
+
+    Qdrant upserts key on the point id, so re-indexing must map a given chunk to
+    the SAME id every time or it creates a duplicate point instead of overwriting.
+    ``hash()`` on a ``str`` is salted per process (``PYTHONHASHSEED``), so it is
+    non-deterministic across restarts — using it here silently duplicated vectors
+    on re-index and broke reproducibility.
+
+    The id is derived from ``(doc_version, chunk_id)`` via SHA-1 (a stable digest,
+    not a security use): the version is included so the same logical chunk id in
+    two document versions maps to distinct points. The digest is truncated to 60
+    bits, which fits Qdrant's unsigned-64 id space with ample collision margin for
+    a single-corpus index.
+    """
+    m = chunk.metadata
+    key = f"{m.doc_version}:{chunk.chunk_id}".encode()
+    return int(hashlib.sha1(key).hexdigest()[:15], 16)
+
+
 def _chunk_to_payload(chunk: Chunk) -> dict[str, Any]:
     m = chunk.metadata
     payload: dict[str, Any] = {
@@ -173,7 +194,7 @@ def index_chunks(
         batch_vecs = embeddings[i : i + batch_size]
         points = [
             PointStruct(
-                id=abs(hash(c.chunk_id)) % (2**63),
+                id=stable_point_id(c),
                 vector=vec,
                 payload=_chunk_to_payload(c),
             )

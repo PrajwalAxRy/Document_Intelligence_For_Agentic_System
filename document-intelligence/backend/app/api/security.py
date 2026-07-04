@@ -356,17 +356,27 @@ class ScopedDocumentStore:
     def exists(self, doc_version: str) -> bool:
         return self.get_by_version(doc_version) is not None
 
-    def iter_scoped(self) -> list[StoredDocument]:
-        """Enumerate only the in-scope stored versions (used by ref resolution)."""
-        from app.ingestion.store import InMemoryDocumentStore
+    def iter_all(self) -> list[StoredDocument]:
+        """Enumerate stored versions — SCOPED, satisfying the store protocol.
 
-        if isinstance(self._inner, InMemoryDocumentStore):
-            return [
-                s
-                for s in self._inner._by_version.values()  # noqa: SLF001 - scoping view coupling
-                if self._principal.can_access(s.doc_id)
-            ]
-        return []
+        The scoping view is itself a :class:`DocumentStore`, so its ``iter_all``
+        MUST already respect scope: it delegates to :meth:`iter_scoped` so no
+        enumeration path (protocol or resolver-specific) can ever leak an
+        out-of-scope document.
+        """
+        return self.iter_scoped()
+
+    def iter_scoped(self) -> list[StoredDocument]:
+        """Enumerate only the in-scope stored versions (used by ref resolution).
+
+        Enumeration goes through the :class:`DocumentStore` protocol
+        (:meth:`~app.ingestion.store.DocumentStore.iter_all`), then filters to the
+        principal's scope. Using the contract method (not a concrete store's
+        private state) is what makes scoping work for ANY conforming store — the
+        swappable-store claim — instead of silently yielding nothing for a
+        non-in-memory implementation.
+        """
+        return [s for s in self._inner.iter_all() if self._principal.can_access(s.doc_id)]
 
 
 def authorized_doc_ids(principal: Principal, all_doc_ids: Iterable[str]) -> set[str]:

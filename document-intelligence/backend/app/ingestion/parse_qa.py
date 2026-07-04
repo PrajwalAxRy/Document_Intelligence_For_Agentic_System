@@ -67,8 +67,28 @@ _PERCENT_TOLERANCE = Decimal("1.0")
 
 # Row/column labels that denote an aggregate the components should sum to.
 _TOTAL_LABEL_RE = re.compile(r"\b(?:grand\s+)?(?:sub)?total\b", re.I)
-# Header markers for a "% of total" / "% share" column.
-_PERCENT_HEADER_RE = re.compile(r"%|\bpercent(?:age)?\b|\bshare\b|\bproportion\b", re.I)
+# Header markers for a percent-of-total / SHARE column — the only kind whose data
+# entries are expected to sum to ~100%. A share is signalled by explicit
+# share/proportion/holding/stake wording, or by an "% of ..." / "... % of total"
+# construction. A BARE "%" (or "percentage") does NOT qualify: "Growth %",
+# "YoY %", "Margin %", "Change %" are per-row rates that must NOT be cross-footed
+# against 100 — treating them as shares wrongly BLOCKS a clean financials table.
+_PERCENT_SHARE_RE = re.compile(
+    r"""
+      \bshare\b
+    | \bproportion\b
+    | \bholding\b
+    | \bstake\b
+    | %\s*of\b            # "% of total", "% of shareholding"
+    | \bpercent(?:age)?\s+of\b
+    | \bof\s+total\b
+    """,
+    re.I | re.X,
+)
+# Headers that look percent-ish but are per-row rates, never shares of a total.
+_PERCENT_RATE_RE = re.compile(
+    r"\b(?:growth|yoy|y-o-y|margin|change|cagr|increase|decrease|rate)\b", re.I
+)
 
 # A page is "garbled" if its extracted text is overwhelmingly non-alphanumeric
 # (mojibake / OCR noise) despite being non-trivially long.
@@ -438,14 +458,31 @@ def _label_cols(table: ParsedTable) -> set[int]:
     return cols
 
 
+def _is_share_header(text: str) -> bool:
+    """True iff a header denotes a percent-of-total SHARE (sums to ~100).
+
+    A per-row rate header (growth / margin / change / YoY / CAGR) is explicitly
+    excluded even if it also matches a share cue, so a "Growth % of total sales"
+    style label is treated as a rate, not a share.
+    """
+    if _PERCENT_RATE_RE.search(text):
+        return False
+    return bool(_PERCENT_SHARE_RE.search(text))
+
+
 def _percent_cols(table: ParsedTable) -> set[int]:
-    """Columns whose header marks a percent-of-total share."""
+    """Columns whose header marks a percent-of-total share (should sum to ~100%).
+
+    Only SHARE columns are returned. A bare "%" / growth / margin / change header
+    is a per-row rate and is deliberately NOT included: cross-footing it against
+    100 is a false positive that wrongly blocks a valid table.
+    """
     cols: set[int] = set()
     for cell in table.cells:
-        if cell.is_header and _PERCENT_HEADER_RE.search(cell.text):
+        if cell.is_header and _is_share_header(cell.text):
             cols.add(cell.col)
     for i, header in enumerate(table.headers):
-        if _PERCENT_HEADER_RE.search(header):
+        if _is_share_header(header):
             cols.add(i)
     return cols
 

@@ -80,6 +80,17 @@ class DocumentStore(Protocol):
         """Whether a version has already been ingested (idempotency check)."""
         ...
 
+    def iter_all(self) -> list[StoredDocument]:
+        """Enumerate every stored version.
+
+        Part of the contract so scope-restricting / resolution paths can list
+        candidate versions without reaching into a concrete store's private state.
+        A conforming store MUST implement this; a Postgres store would back it with
+        a query (and callers should prefer a keyed lookup where one exists rather
+        than a full scan).
+        """
+        ...
+
 
 class InMemoryDocumentStore:
     """Thread-safe, in-process :class:`DocumentStore` for dev / tests.
@@ -116,6 +127,10 @@ class InMemoryDocumentStore:
     def exists(self, doc_version: str) -> bool:
         with self._lock:
             return doc_version in self._by_version
+
+    def iter_all(self) -> list[StoredDocument]:
+        with self._lock:
+            return list(self._by_version.values())
 
 
 __all__ = ["StoredDocument", "DocumentStore", "InMemoryDocumentStore"]
