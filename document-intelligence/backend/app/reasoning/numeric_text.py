@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import re
 from decimal import Decimal, InvalidOperation
+from typing import NamedTuple
 
 # Fiscal-period tokens to strip BEFORE extracting numeric literals so their digits
 # are not mistaken for asserted figures. Covers ``FY23``, ``FY2023``, ``FY 23``,
@@ -128,3 +129,267 @@ def numeric_literals(text: str, *, strip_fy: bool = True) -> set[Decimal]:
         except InvalidOperation:  # pragma: no cover - regex guarantees parseable
             continue
     return tokens
+
+
+# ── Unit-aware ("typed") numeric extraction (shared runtime ⇄ eval) ────────────
+#
+# ``numeric_literals`` collapses ``12%``, ``12 crore``, ``$12``, ``12bps`` and
+# ``12th`` all to the bare ``Decimal("12")``. That is too weak for the runtime
+# faithfulness gates: a count→percentage reframe ("Attrition count was 12" →
+# "Attrition was 12%") slips through because ``12`` == ``12``. The eval side
+# (``eval_metrics``) already preserves a distinguishing UNIT/kind per figure; this
+# helper centralises that logic so the eval and runtime gates share ONE extractor
+# and never diverge again.
+#
+# Crucial boundary with the scale gate (do NOT double-handle scale words): magnitude
+# SCALE words (crore/lakh/mn/bn/thousand and their abbreviations Cr/Lac/…) are
+# reconciled separately by :func:`app.reasoning.units.parse_scale` (crore≡Cr). If the
+# typed kind captured them, a spelled ``120 crore`` (no attached suffix) and an
+# abbreviated ``120 Cr`` would get DIFFERENT kinds and a faithful figure would be
+# wrongly dropped. So a scale suffix (``cr``/``mn``/``bn``/``k``/``b``/``m``) collapses
+# to the BARE kind here; the typed kind only distinguishes the units the scale gate does
+# NOT cover: percentage, currency symbol, basis points, percentage points, multiplier
+# ``x``, and ordinal day suffixes.
+
+# Non-scale unit suffixes that DO change the financial claim (and are not scale words).
+# Ordered longest-first so "bps" is not truncated to "b" and ordinals win over "d".
+_KIND_UNITS: tuple[str, ...] = (
+    "bps",
+    "pp",
+    "st",
+    "nd",
+    "rd",
+    "th",
+    "x",
+    "%",
+)
+# Scale-word suffixes reconciled by the scale gate — recognised so they are consumed
+# (not left to bleed into the trailing look-ahead) but mapped to the BARE kind so
+# ``120 Cr`` and spelled ``120 crore`` compare equal here (the scale gate does the
+# magnitude reconciliation). Single-letter magnitude suffixes (k/m/b) live here too.
+_SCALE_SUFFIXES: tuple[str, ...] = ("cr", "bn", "mn", "k", "m", "b", "d")
+_ALL_TYPED_UNITS: tuple[str, ...] = _KIND_UNITS + _SCALE_SUFFIXES
+_TYPED_UNIT_ALT = "|".join(re.escape(u) for u in _ALL_TYPED_UNITS)
+
+# Currency symbols that bind to the FRONT of a figure (a currency swap is a real
+# defect). An ISO word code ("USD"/"EUR") is deliberately NOT here so a symbol never
+# reconciles with a word.
+_CURRENCY_SYMBOLS = "$€£₹"
+_CUR_ALT = f"[{re.escape(_CURRENCY_SYMBOLS)}]"
+
+# A typed numeric literal: optional leading currency symbol, optional sign, the value
+# (Western/Indian grouping or decimal), then an optional single-spaced non-scale/scale
+# unit. The leading boundary look-behind refuses to start inside an identifier /
+# hyphenated model name; the trailing look-ahead rejects a digit that runs into a
+# longer identifier. Mirrors ``eval_metrics._NUMERIC_RE`` (currency may precede the
+# sign here to also catch "₹-5"; both orders normalise identically).
+_TYPED_NUMBER_RE = re.compile(
+    rf"(?<![A-Za-z0-9\-])(?:{_CUR_ALT})?-?(?:{_CUR_ALT})?\d[\d,]*(?:\.\d+)?"
+    rf"(?: ?(?:{_TYPED_UNIT_ALT}))?(?![A-Za-z0-9])"
+)
+
+
+class TypedFigure(NamedTuple):
+    """A numeric figure tagged with its distinguishing non-scale unit-kind.
+
+    ``value`` is the signed Decimal magnitude; ``kind`` is the normalised unit that
+    makes the claim distinct from a bare number of the same value — one of:
+
+    * ``""`` — a bare number (or a scale-only figure: ``120``, ``120 crore``,
+      ``120 Cr``; scale reconciliation is the scale gate's job, not the kind's);
+    * ``"%"`` — a percentage (``12%``, ``54 %``);
+    * a currency symbol (``"$"``, ``"₹"``, ``"€"``, ``"£"``) — a currency figure;
+    * ``"bps"`` / ``"pp"`` / ``"x"`` — basis points, percentage points, multiplier;
+    * ``"ord"`` — an ordinal day (``20th``/``3rd``), so a date-day swap is caught.
+
+    Two figures reconcile ONLY when both value AND kind match. A ``%`` figure is never
+    satisfied by a bare or crore figure; ``120 crore`` and ``120 Cr`` both carry kind
+    ``""`` so they still reconcile (their crore-vs-lakh distinction is the scale gate's).
+    """
+
+    value: Decimal
+    kind: str
+
+
+_ORDINAL_SUFFIXES = frozenset({"st", "nd", "rd", "th"})
+
+
+def _classify_typed(match: str) -> TypedFigure | None:
+    """Split one matched literal into ``(signed Decimal value, kind)``.
+
+    Scale suffixes (cr/mn/bn/k/m/b/d) → the BARE kind (``""``) so scale is left to the
+    scale gate; ``%`` / currency / bps / pp / x / ordinal are preserved as the kind.
+    A currency symbol takes precedence as the kind over any (usually absent) suffix.
+    Returns ``None`` if the core is not a parseable number.
+    """
+    literal = match.strip()
+    currency = ""
+    # A currency symbol may sit before or after the sign ("$-5" / "-$5" / "₹5").
+    if literal and literal[0] in _CURRENCY_SYMBOLS:
+        currency = literal[0]
+        literal = literal[1:]
+    sign = ""
+    if literal.startswith("-"):
+        sign = "-"
+        literal = literal[1:]
+    if literal and literal[0] in _CURRENCY_SYMBOLS:
+        currency = literal[0]
+        literal = literal[1:]
+
+    unit = ""
+    for u in _ALL_TYPED_UNITS:  # longest-first: "bps"/ordinals before "b"/"d"
+        if literal.endswith(u):
+            unit = u
+            literal = literal[: -len(u)]
+            break
+
+    core = sign + literal.replace(",", "").strip().rstrip(".")
+    if not core or core in {"-", "."}:
+        return None
+    try:
+        value = Decimal(core)
+    except InvalidOperation:  # pragma: no cover - regex guarantees parseable
+        return None
+
+    # Determine the distinguishing kind. Currency binds strongest (a currency swap is
+    # a defect); then the non-scale unit; scale suffixes collapse to bare.
+    if currency:
+        kind = currency
+    elif unit in _ORDINAL_SUFFIXES:
+        kind = "ord"
+    elif unit in _KIND_UNITS:
+        kind = unit
+    else:  # scale suffix (cr/mn/bn/k/m/b/d) or no suffix → bare (scale gate handles it)
+        kind = ""
+    return TypedFigure(value=value, kind=kind)
+
+
+def kind_from_unit(unit: str | None) -> str:
+    """Map a free-text unit label (e.g. a ``CalcResult.unit``) to a typed kind.
+
+    ``"%"``/``"percent"`` → ``"%"``; a currency symbol → that symbol; ``"bps"`` /
+    ``"pp"`` / ``"x"`` → themselves; an ordinal → ``"ord"``; anything else (a scale
+    word, a bare/absent unit, an ISO currency WORD) → the BARE kind ``""`` so it
+    reconciles with a bare figure and lets the scale gate own magnitude words. This
+    lets a deterministic calc whose ``unit`` is ``"%"`` satisfy a ``"12%"`` claim
+    figure on both value and kind.
+    """
+    if not unit:
+        return ""
+    u = unit.strip().lower()
+    if not u:
+        return ""
+    if u in {"%", "percent", "percentage", "pct"}:
+        return "%"
+    if u in {"bps", "basis points", "basis point"}:
+        return "bps"
+    if u in {"pp", "percentage point", "percentage points"}:
+        return "pp"
+    if u == "x":
+        return "x"
+    if u in _ORDINAL_SUFFIXES:
+        return "ord"
+    # A leading currency symbol as the unit label (e.g. "$", "₹").
+    if unit.strip() and unit.strip()[0] in _CURRENCY_SYMBOLS:
+        return unit.strip()[0]
+    return ""
+
+
+def typed_numeric_literals(text: str, *, strip_fy: bool = True) -> set[TypedFigure]:
+    """The set of unit-aware numeric figures asserted by ``text``.
+
+    Each figure is a :class:`TypedFigure` ``(value, kind)`` so the faithfulness gates
+    can require a match on BOTH value and unit-kind — a ``%`` figure is only satisfied
+    by a ``%`` figure, a currency figure by the same currency, a bare number by a bare
+    number — while scale words (crore≡Cr) remain the scale gate's concern (kind ``""``).
+
+    Fiscal-year tokens are stripped first (finding 3) so ``FY23`` never contributes a
+    spurious ``23``. This is the SINGLE unit-aware extractor shared by both the runtime
+    gates (grounding/summarizer) and the eval metrics.
+    """
+    source = strip_fiscal_years(text) if strip_fy else text
+    out: set[TypedFigure] = set()
+    for m in _TYPED_NUMBER_RE.findall(source):
+        fig = _classify_typed(m)
+        if fig is not None:
+            out.add(fig)
+    return out
+
+
+# ── String-form unit-aware extraction (the eval-side surface, shared regex) ─────
+#
+# The eval metrics compare figures as normalised STRINGS that preserve the FULL
+# surface unit (``"768d"``, ``"₹40cr"``, ``"20th"``, ``"-12%"``) rather than a
+# collapsed (value, kind). Both live here now so there is ONE numeric regex
+# (:data:`_TYPED_NUMBER_RE`) behind the whole codebase; :mod:`app.reasoning.eval_metrics`
+# imports :func:`split_unit_surface` and :func:`numeric_string_literals` from here.
+
+# Full surface-unit vocabulary (scale suffixes included, e.g. "cr"/"mn"/"bn"/"d")
+# used for the STRING form so the eval side keeps "768d" != "768" and "₹40cr" intact.
+# Ordered longest-first for correct trailing-unit stripping.
+_SURFACE_UNITS: tuple[str, ...] = (
+    "bps",
+    "pp",
+    "cr",
+    "bn",
+    "mn",
+    "st",
+    "nd",
+    "rd",
+    "th",
+    "d",
+    "k",
+    "m",
+    "b",
+    "x",
+    "%",
+)
+
+
+def split_unit_surface(literal: str) -> tuple[str, str, str]:
+    """Split a matched literal into ``(currency, signed numeric core, unit)`` strings.
+
+    e.g. ``"768d" -> ("", "768", "d")``, ``"40%" -> ("", "40", "%")``,
+    ``"$0.01" -> ("$", "0.01", "")``, ``"₹40cr" -> ("₹", "40", "cr")``,
+    ``"20th" -> ("", "20", "th")``, ``"-12%" -> ("", "-12", "%")``. A leading ``-``
+    sign is kept on the core; a leading currency symbol is captured; thousands
+    separators, an inner space before the unit, and a stray trailing ``.`` are stripped.
+    This is the eval-side normalisation (full surface unit preserved).
+    """
+    sign = ""
+    if literal.startswith("-"):
+        sign = "-"
+        literal = literal[1:]
+    currency = ""
+    if literal and literal[0] in _CURRENCY_SYMBOLS:
+        currency = literal[0]
+        literal = literal[1:]
+    unit = ""
+    for u in _SURFACE_UNITS:  # longest-first: "bps"/ordinals before "b"/"d"
+        if literal.endswith(u):
+            unit = u
+            literal = literal[: -len(u)]
+            break
+    core = sign + literal.replace(",", "").strip().rstrip(".")
+    return currency, core, unit
+
+
+def numeric_string_literals(text: str | None) -> set[str]:
+    """Normalised surface-form numeric literals (e.g. ``{"54", "40%", "768d", "$0.01"}``).
+
+    The eval-side extractor: thousands separators and an inner space before a unit are
+    stripped so ``1,024`` matches ``1024`` and ``54 %`` matches ``54%``; a recognised
+    unit suffix, a leading currency symbol, and an ordinal day suffix are PRESERVED.
+    Fiscal-years are NOT stripped here (the eval side historically did not) — the caller
+    provides answer/context text directly. Shares :data:`_TYPED_NUMBER_RE` with the
+    runtime typed extractor so the two number systems cannot diverge.
+    """
+    if not text:
+        return set()
+    out: set[str] = set()
+    for m in _TYPED_NUMBER_RE.findall(text):
+        currency, core, unit = split_unit_surface(m)
+        if not core or core in {"-", "."}:
+            continue
+        out.add(currency + core + unit)
+    return out

@@ -58,7 +58,13 @@ from app.models.grounding import (
 )
 from app.models.numeric import CalcResult, Scale
 from app.models.retrieval import SearchResult
-from app.reasoning.numeric_text import numeric_literals, strip_fiscal_years
+from app.reasoning.numeric_text import (
+    TypedFigure,
+    kind_from_unit,
+    numeric_literals,
+    strip_fiscal_years,
+    typed_numeric_literals,
+)
 from app.reasoning.units import parse_scale
 
 logger = get_logger(__name__)
@@ -330,6 +336,16 @@ def _numbers_all_accounted(
     dropped. A claim with no numbers is not the caller's concern here (the caller
     only invokes this for numeric claims).
 
+    Unit-kind fidelity (batch P)
+    ----------------------------
+    The figure gate is unit-aware: a claim figure is only accounted when a span figure
+    (or referenced calc, for a bare figure) matches on BOTH value AND unit-kind, where
+    kind distinguishes ``%`` / currency symbol / bps / pp / x / ordinal from a bare
+    number. This drops a count→percentage (or count→currency) reframe — "EBITDA margin
+    was 120%" against a span "EBITDA was 120 crore" — that bare-Decimal equality wrongly
+    admitted (``120% ≡ 120``). Scale words carry the BARE kind and stay the scale gate's
+    job (crore≡Cr survives), so this does NOT re-break the scale-abbreviation equivalence.
+
     Scale fidelity (finding 2)
     --------------------------
     Bare Decimal equality alone treats "120 crore" and "120 lakh" as identical (a
@@ -354,9 +370,15 @@ def _numbers_all_accounted(
     span "120 Cr" survives instead of being falsely dropped on a spelled-vs-abbreviated
     mismatch.
     """
-    span_nums = _numeric_tokens(span_text)
     calc_values = {c.value for c in referenced_calcs}
-    accounted = span_nums | calc_values
+    # Typed calc figures: a referenced calc backs a claim figure on value AND unit-kind
+    # (its ``unit`` label mapped via :func:`kind_from_unit` — e.g. a growth calc with
+    # unit "%" backs a "20%" claim). We also admit the BARE kind for each calc value so a
+    # calc reported without a unit still backs a bare claim figure (prior behaviour).
+    calc_typed: set[TypedFigure] = set()
+    for c in referenced_calcs:
+        calc_typed.add(TypedFigure(value=c.value, kind=""))
+        calc_typed.add(TypedFigure(value=c.value, kind=kind_from_unit(c.unit)))
 
     # Finding 3 — worded magnitudes: every number-word the claim asserts must also
     # be present in the cited span (else the claim states a magnitude the span does
@@ -367,11 +389,21 @@ def _numbers_all_accounted(
         if not claim_words <= span_words:
             return False
 
-    claim_nums = _numeric_tokens(claim_text)
-    if not claim_nums and not claim_words:
+    # Unit-aware figure gate (batch P): each claim figure must match a span figure on
+    # BOTH value AND unit-kind, or be the value of a referenced calc. This closes the
+    # percentage/currency-blind hole where a count→percentage reframe ("120%" vs a span
+    # "120 crore") was admitted because bare-Decimal equality collapsed 120% ≡ 120.
+    # A calc value is a bare magnitude, so it only satisfies a BARE-kind claim figure.
+    # Scale words (crore≡Cr) still carry the BARE kind here and are reconciled by the
+    # scale gate below — the kind only distinguishes %/currency/bps/pp/x/ordinal.
+    claim_typed = typed_numeric_literals(claim_text)
+    if not claim_typed and not claim_words:
         return True  # nothing numeric (digit or worded) to account for
-    if not claim_nums <= accounted:
-        return False
+    span_typed = typed_numeric_literals(span_text)
+    accounted_typed = span_typed | calc_typed
+    for figure in claim_typed:
+        if figure not in accounted_typed:
+            return False
 
     # Finding 2 — scale fidelity: every scale-qualified figure in the claim must be
     # matched at the SAME scale in the span (or be calc-backed by value). This turns

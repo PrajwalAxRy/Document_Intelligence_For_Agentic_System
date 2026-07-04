@@ -907,3 +907,114 @@ def test_summarization_malformed_llm_output_is_safe(
     assert not exec_summary.sections
     assert not exec_summary.cited_claims
     assert exec_summary.citation_coverage == pytest.approx(1.0)  # vacuously
+
+
+# ── Batch P: unit-aware clause association (count→percentage reframe drops) ────
+
+
+def test_summarization_count_reframed_as_percentage_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CRITICAL (batch P): source states a COUNT ('Attrition count was 12'); a composed
+    'Attrition was 12%' reframes the bare 12 as a percentage. With NO judge backstop the
+    summarizer's own gate must DROP it — the unit-aware clause association requires the
+    figure to match on value AND kind, and the clause has a bare 12, not a 12%."""
+    store = _grouped_figure_store("Attrition count was 12 during FY23.")
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "People.",
+                "cited_claims": [
+                    {"text": "Attrition was 12%.", "page": 42, "section": "Financials"},
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(store)
+    kept = {c.text for c in exec_summary.cited_claims}
+    dropped = {c.text for c in exec_summary.dropped_claims}
+    assert "Attrition was 12%." not in kept
+    assert "Attrition was 12%." in dropped
+
+
+def test_summarization_faithful_percentage_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (batch P): a faithful percentage — source 'Attrition rate was 12%' →
+    composed 'Attrition was 12%' — SURVIVES (value AND kind both %)."""
+    store = _grouped_figure_store("Attrition rate was 12% during FY23.")
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "People.",
+                "cited_claims": [
+                    {"text": "Attrition was 12%.", "page": 42, "section": "Financials"},
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(store)
+    assert "Attrition was 12%." in {c.text for c in exec_summary.cited_claims}
+    assert not exec_summary.dropped_claims
+
+
+def test_summarization_scale_abbreviation_still_survives_after_batch_p(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression guard (batch P must not re-break batch O): source '120 Cr' → composed
+    '120 crore' still SURVIVES (scale words carry the bare kind; crore≡Cr via the scale
+    gate)."""
+    store = _grouped_figure_store("Revenue was 120 Cr in FY23.")
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Financials.",
+                "cited_claims": [
+                    {"text": "Revenue was 120 crore in FY23.", "page": 42, "section": "Financials"},
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(store)
+    assert "Revenue was 120 crore in FY23." in {c.text for c in exec_summary.cited_claims}
+    assert not exec_summary.dropped_claims
+
+
+def test_summarization_metric_swap_still_dropped_after_batch_p(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression guard (batch P): the metric-swap gate still bites. Source bundles two
+    metrics sharing a figure; a swap ('Profit was 120 crore') still DROPS on the label
+    anchor, unaffected by the unit-kind change."""
+    store = _grouped_figure_store("Revenue was 120 crore and profit was 20 crore in FY23.")
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Financials.",
+                "cited_claims": [
+                    {"text": "Profit was 120 crore.", "page": 42, "section": "Financials"},
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(store)
+    kept = {c.text for c in exec_summary.cited_claims}
+    dropped = {c.text for c in exec_summary.dropped_claims}
+    assert "Profit was 120 crore." not in kept
+    assert "Profit was 120 crore." in dropped

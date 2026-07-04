@@ -42,7 +42,11 @@ from app.models.summaries import (
     HierarchicalSummaryStore,
     Summary,
 )
-from app.reasoning.numeric_text import numeric_literals, strip_fiscal_years
+from app.reasoning.numeric_text import (
+    numeric_literals,
+    strip_fiscal_years,
+    typed_numeric_literals,
+)
 from app.reasoning.units import parse_scale
 
 logger = get_logger(__name__)
@@ -269,7 +273,12 @@ def _numbers_co_occur_in_a_clause(claim: CitedClaim, src: CitedClaim) -> bool:
     Instead we segment the source claim into clauses and require, for EVERY numeric
     literal the composed claim asserts, a SINGLE source clause that contains BOTH:
 
-    - that exact number (Decimal-equality, fiscal-years stripped), AND
+    - that exact number matched on BOTH value AND unit-kind (fiscal-years stripped) —
+      unit-kind distinguishes ``%`` / currency / bps / pp / x / ordinal from a bare
+      number, so a count→percentage reframe ("Attrition count was 12" → "Attrition was
+      12%") DROPS because the clause has a bare ``12`` not a ``12%`` (batch P); scale
+      words (crore≡Cr) carry the bare kind and are reconciled by the scale/anchor gate,
+      so a faithful abbreviated-vs-spelled figure still SURVIVES, AND
     - all of the composed claim's non-numeric anchor tokens (subject/label), AND
     - if the composed claim names a fiscal period, that same period.
 
@@ -280,15 +289,15 @@ def _numbers_co_occur_in_a_clause(claim: CitedClaim, src: CitedClaim) -> bool:
       * source "Revenue was 120 crore in FY22 and 150 crore in FY23" ⊬ "Revenue was
         120 crore in FY23" (120 lives in the FY22 clause — wrong-year attribution).
     """
-    claim_nums = _numeric_tokens(claim.text)
+    claim_figs = typed_numeric_literals(claim.text)
     claim_anchors = _anchor_tokens(claim.text)
     claim_periods = _fiscal_periods(claim.text)
 
     clauses = _clauses(src.text)
-    for number in claim_nums:
+    for figure in claim_figs:
         matched = False
         for clause in clauses:
-            if number not in _numeric_tokens(clause):
+            if figure not in typed_numeric_literals(clause):
                 continue
             if not claim_anchors <= _anchor_tokens(clause):
                 continue

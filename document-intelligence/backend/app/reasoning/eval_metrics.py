@@ -55,6 +55,7 @@ from app.models.eval import (
     RetrievalMetrics,
     SourceSpan,
 )
+from app.reasoning.numeric_text import numeric_string_literals as _numbers
 
 logger = get_logger(__name__)
 
@@ -123,6 +124,13 @@ _STOPWORDS = frozenset(
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:[.,][0-9]+)?%?", re.IGNORECASE)
 
+
+# The unit-aware numeric extractor (``_numbers`` = ``numeric_string_literals``) and its
+# per-literal splitter (``split_unit_surface``) live in :mod:`app.reasoning.numeric_text`:
+# both the runtime faithfulness gates and these eval metrics now share ONE numeric regex
+# so the two number systems can never diverge again. The rationale below documents the
+# design of that shared extractor.
+#
 # A numeric literal: an integer/decimal optionally carrying a short UNIT suffix
 # (e.g. "54", "63.75", "23.75%", "1,024", "768d", "1024d", "40pp", "12bps",
 # "₹40cr", "3.5x", "$5m"). Used to harden faithfulness and drive the per-item
@@ -170,38 +178,6 @@ _TOKEN_RE = re.compile(r"[a-z0-9]+(?:[.,][0-9]+)?%?", re.IGNORECASE)
 # After an optional unit the trailing look-ahead ``(?![A-Za-z0-9])`` still rejects
 # a digit that runs into a longer identifier token (e.g. the "3" in
 # "text-embedding-3small" or a stray "40xyz").
-_NUMERIC_UNITS = (
-    "bps",
-    "pp",
-    "cr",
-    "bn",
-    "mn",
-    "st",
-    "nd",
-    "rd",
-    "th",
-    "d",
-    "k",
-    "m",
-    "b",
-    "x",
-    "%",
-)
-_UNIT_ALT = "|".join(re.escape(u) for u in _NUMERIC_UNITS)
-# Currency symbols that bind to the FRONT of a figure. Kept as a small explicit set
-# of the symbols that appear in the corpus / financial writing; an ISO word code
-# ("USD", "EUR") is deliberately NOT here so a symbol never reconciles with a word.
-_CURRENCY_SYMBOLS = "$€£₹"
-_CUR_ALT = f"[{re.escape(_CURRENCY_SYMBOLS)}]"
-# An OPTIONAL single space is allowed before the unit so financial text that spaces
-# its percent sign ("54 %") extracts the same figure as "54%" — otherwise the
-# gate's strict %-distinction would false-positive on spaced-percent evidence.
-_NUMERIC_RE = re.compile(
-    rf"(?<![A-Za-z0-9\-])-?(?:{_CUR_ALT})?\d[\d,]*(?:\.\d+)?"
-    rf"(?: ?(?:{_UNIT_ALT}))?(?![A-Za-z0-9])"
-)
-
-
 def _tokens(text: str | None) -> list[str]:
     """Lowercase content tokens; keeps numbers/percentages intact (e.g. ``54%``)."""
     if not text:
@@ -212,57 +188,6 @@ def _tokens(text: str | None) -> list[str]:
 
 def _token_set(text: str | None) -> set[str]:
     return set(_tokens(text))
-
-
-def _split_unit(literal: str) -> tuple[str, str, str]:
-    """Split a matched literal into its currency prefix, numeric core, and unit.
-
-    e.g. ``"768d" -> ("", "768", "d")``, ``"40%" -> ("", "40", "%")``,
-    ``"$0.01" -> ("$", "0.01", "")``, ``"₹40cr" -> ("₹", "40", "cr")``,
-    ``"20th" -> ("", "20", "th")``, ``"54 %" -> ("", "54", "%")``,
-    ``"-12%" -> ("", "-12", "%")``, ``"-40" -> ("", "-40", "")``.
-    A leading ``-`` sign (finding 3) is kept as part of the numeric core so a negative
-    figure stays distinct from its positive twin ("-12%" != "12%"). A leading currency
-    symbol is captured; thousands separators, any inner space before the unit, and a
-    stray trailing ``.`` are stripped from the core.
-    """
-    sign = ""
-    if literal.startswith("-"):
-        sign = "-"
-        literal = literal[1:]
-    currency = ""
-    if literal and literal[0] in _CURRENCY_SYMBOLS:
-        currency = literal[0]
-        literal = literal[1:]
-    unit = ""
-    for u in _NUMERIC_UNITS:  # longest-first: "bps"/ordinals before "b"/"d"
-        if literal.endswith(u):
-            unit = u
-            literal = literal[: -len(u)]
-            break
-    core = sign + literal.replace(",", "").strip().rstrip(".")
-    return currency, core, unit
-
-
-def _numbers(text: str | None) -> set[str]:
-    """Normalised numeric literals in ``text`` (e.g. ``{"54", "40%", "768d", "$0.01", "20th"}``).
-
-    Thousands separators and any inner space before a unit are stripped so ``1,024``
-    matches ``1024`` and ``54 %`` matches ``54%``. Any recognised unit suffix, a
-    leading currency symbol, and an ordinal day suffix are PRESERVED because "40" and
-    "40%", "768" and "768d", "0.01" and "$0.01", and "20th" and "25th" are different
-    financial claims. Digits embedded in identifiers / hyphenated model names
-    (``text-embedding-3``) are excluded by :data:`_NUMERIC_RE`.
-    """
-    if not text:
-        return set()
-    out: set[str] = set()
-    for m in _NUMERIC_RE.findall(text):
-        currency, core, unit = _split_unit(m)
-        if not core or core == ".":
-            continue
-        out.add(currency + core + unit)
-    return out
 
 
 def _numeric_fidelity(answer: str | None, support_text: str) -> float | None:

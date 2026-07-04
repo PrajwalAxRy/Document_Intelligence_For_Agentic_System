@@ -709,3 +709,101 @@ def test_grounding_supported_beyond_excerpt_cutoff_survives(
     assert len(ga.claims) == 1
     cit = ga.claims[0].citations[0]
     assert cit.excerpt is not None and cit.excerpt.endswith("…")
+
+
+# ── Batch P: unit-aware numeric gate (percentage / currency vs bare) ──────────
+
+
+def test_grounding_percentage_vs_crore_span_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CRITICAL (batch P): the judge says YES, but the claim asserts '120%' while the
+    span states '120 crore'. The unit-aware figure gate requires value AND kind to
+    match — a '%' figure is never satisfied by a bare/crore figure — so the fabricated
+    percentage framing is DROPPED even with a lenient judge."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "EBITDA was 120 crore in FY23.")]
+    ga = grounding.ground_answer("EBITDA margin was 120% in FY23. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+def test_grounding_percentage_vs_currency_crore_return_on_equity_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch P: 'Return on equity was 500%.' against a span 'Net worth stood at 500
+    crore.' is a count→percentage reframe and DROPS (500% != 500 crore)."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "Net worth stood at 500 crore.")]
+    ga = grounding.ground_answer("Return on equity was 500%. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+
+
+def test_grounding_percentage_faithful_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (batch P): a faithful '12%' claim against a span that states '12%'
+    SURVIVES — the unit-aware gate matches value AND kind (% ↔ %)."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "The EBITDA margin was 12% in FY23.")]
+    ga = grounding.ground_answer("EBITDA margin was 12% in FY23. [chunk-1]", results)
+
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+
+
+def test_grounding_percentage_spaced_percent_span_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (batch P): a '12%' claim is supported by a span that spaces its
+    percent sign ('12 %') — the shared extractor normalises the inner space."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "The margin was 12 % in FY23.")]
+    ga = grounding.ground_answer("Margin was 12% in FY23. [chunk-1]", results)
+
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+
+
+def test_grounding_currency_symbol_vs_bare_span_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch P (currency kind): '$12' against a span that states a bare '12' DROPS —
+    a currency figure is not satisfied by a bare number of the same value."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "The board approved a bonus of 12 shares per holder.")]
+    ga = grounding.ground_answer("The dividend was $12 per share. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+
+
+def test_grounding_currency_symbol_match_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (batch P currency): '$12' against a span stating '$12' SURVIVES."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "The declared dividend was $12 per share.")]
+    ga = grounding.ground_answer("The dividend was $12 per share. [chunk-1]", results)
+
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+
+
+def test_grounding_typed_literals_tag_percent_and_bare_distinctly() -> None:
+    """Direct (batch P): the shared typed extractor tags % / currency distinctly while
+    scale words collapse to the bare kind so crore≡Cr still reconciles."""
+    from decimal import Decimal
+
+    from app.reasoning.numeric_text import TypedFigure, typed_numeric_literals
+
+    assert typed_numeric_literals("margin was 12%") == {TypedFigure(Decimal("12"), "%")}
+    assert typed_numeric_literals("EBITDA was 120 crore") == {TypedFigure(Decimal("120"), "")}
+    assert typed_numeric_literals("EBITDA was 120 Cr") == {TypedFigure(Decimal("120"), "")}
+    assert typed_numeric_literals("dividend of $12") == {TypedFigure(Decimal("12"), "$")}
+    # % and bare of the same value are distinct figures.
+    assert typed_numeric_literals("12%") != typed_numeric_literals("12")
