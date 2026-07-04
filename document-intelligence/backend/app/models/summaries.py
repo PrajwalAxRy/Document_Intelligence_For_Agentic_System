@@ -85,6 +85,18 @@ class ExecutiveSummary(BaseModel):
 
     doc_version: str
     text: str
+    overview_grounded: bool = Field(default=False)
+    """Whether ``text`` (the free-flowing executive overview) has passed the same
+    per-claim faithfulness/entailment gate as ``cited_claims``.
+
+    Deliberately ``False`` (batch V item 2): unlike the per-section ``cited_claims`` —
+    each of which must clear :func:`app.reasoning.summarizer._supported_by_pool` (a
+    deterministic prefilter + LLM entailment against the source-claim pool) — the overview
+    is a whole-document SYNTHESIS surfaced verbatim from the LLM composition. It is NOT
+    run through that per-claim gate (doing so would over-drop legitimate high-level prose
+    that does not lexically reuse any single source claim), so it must NOT be treated as
+    audited/grounded. Callers rendering the overview should surface it as unaudited
+    synthesis (the audited, citation-backed content lives in ``sections``/``cited_claims``)."""
     sections: list[ExecutiveSummarySection] = Field(default_factory=list)
     cited_claims: list[CitedClaim] = Field(default_factory=list)
     citation_coverage: float = Field(default=0.0, ge=0.0, le=1.0)

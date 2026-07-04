@@ -1545,3 +1545,60 @@ def test_summarization_prefilter_gates_entailment_calls(
     assert not exec_summary.cited_claims
     assert len(exec_summary.dropped_claims) == 1
     assert calls == []  # entailment judge never invoked on a non-matching claim
+
+
+# ── Batch V item 2: the overview is explicitly ungrounded synthesis ───────────
+#
+# ``ExecutiveSummary.text`` (the overview) is surfaced verbatim from the LLM composition
+# WITHOUT passing through the per-claim ``_supported_by_pool`` faithfulness gate that
+# ``cited_claims`` must clear. Running per-claim entailment over free-flowing document-
+# level prose would over-drop legitimate synthesis, so option (b) is taken: the overview
+# is explicitly marked UNGROUNDED (``overview_grounded is False``) so no caller treats it
+# as audited. The audited content lives in ``sections`` / ``cited_claims``.
+
+
+def test_summarization_overview_marked_ungrounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch V item 2: an overview containing a sentence NOT supported by any source
+    claim is still surfaced verbatim (it is free-flowing synthesis), but the summary is
+    explicitly flagged ``overview_grounded is False`` so no caller mistakes it for
+    audited, citation-backed content. The per-section cited_claims remain gated."""
+    payload = {
+        # An overview asserting a fact NO source claim supports (fabricated peer count).
+        "overview": (
+            "The prospectus covers issue details and financials, and the company is the "
+            "largest of its 47 domestic peers."
+        ),
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Revenue and profitability.",
+                "cited_claims": [
+                    {
+                        "text": "Total revenue was 100 crore in FY23.",
+                        "page": 42,
+                        "section": "Financial Information",
+                    },
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(_store())
+
+    # The overview is carried verbatim (free-flowing synthesis is not per-claim gated)…
+    assert "47 domestic peers" in exec_summary.text
+    # …but is explicitly flagged UNGROUNDED so no caller treats it as audited.
+    assert exec_summary.overview_grounded is False
+    # The audited, per-claim-gated content still holds: the faithful section claim survives.
+    assert "Total revenue was 100 crore in FY23." in {c.text for c in exec_summary.cited_claims}
+
+
+def test_summarization_overview_grounded_default_is_false() -> None:
+    """Direct (batch V item 2): the model default asserts the overview is ungrounded, so a
+    summary built without the flag being set is never silently treated as audited."""
+    from app.models.summaries import ExecutiveSummary
+
+    assert ExecutiveSummary(doc_version="v1", text="synthesis").overview_grounded is False

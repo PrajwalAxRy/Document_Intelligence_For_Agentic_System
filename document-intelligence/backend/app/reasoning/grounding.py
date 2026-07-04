@@ -404,6 +404,18 @@ def _numbers_all_accounted(
     # A calc value is a bare magnitude, so it only satisfies a BARE-kind claim figure.
     # Scale words (crore≡Cr) still carry the BARE kind here and are reconciled by the
     # scale gate below — the kind only distinguishes %/currency/bps/pp/x/ordinal.
+    #
+    # BELT-AND-BRACES (batch V, item 3): this whole-span typed-figure MEMBERSHIP loop is
+    # deliberately redundant with the clause-level gate below (which also requires every
+    # claim figure to appear — value AND unit-kind — in the span, via
+    # :func:`numbers_co_occur_in_a_clause`). It is kept ON PURPOSE as a cheap, independent
+    # first line of defence so that a future refactor of the clause gate — e.g. broadening
+    # an early-return, or a bug that lets an unmatched figure slip past clause segmentation
+    # — cannot silently re-open the fabricated-figure hole (a claim figure that is neither
+    # in the span nor calc-backed). It runs on the FULL span (no clause segmentation), so
+    # its guarantee does not depend on how clauses are split. Do not delete it; the
+    # combined behaviour is pinned by ``test_grounding_typed_membership_gate_*`` so both
+    # layers stay wired.
     claim_typed = typed_numeric_literals(claim_text)
     if not claim_typed and not claim_words:
         return True  # nothing numeric (digit or worded) to account for
@@ -433,14 +445,38 @@ def _numbers_all_accounted(
     # scale). This turns a crore-vs-lakh comparison from "equal" into a rejected 100x
     # mismatch, and (batch R) refuses a scale-less calc as backing for a scaled claim.
     claim_scaled = _scaled_literals(claim_text)
+    span_scaled = _scaled_literals(span_text)
     if claim_scaled:
-        span_scaled = _scaled_literals(span_text)
         for value, scale in claim_scaled:
             if (value, scale) in span_scaled:
                 continue
             if (value, scale) in calc_scaled:
                 continue
             return False
+
+    # Bare-vs-scaled under-specification (batch V): the mirror of the scale gate above.
+    # The block above only fires when the CLAIM carries a scale, so a BARE claim figure
+    # ("Revenue was 100") was admitted against a span that SCALE-QUALIFIES that same value
+    # ("Revenue was 100 crore") — the bare figure and the scale-collapsed span figure both
+    # carry the BARE typed kind, so the typed gate matched them. That is under-specified and
+    # misleading: dropping the scale turns "100 crore" into "100". Fail-closed — when the
+    # span scale-qualifies a value, a claim asserting that SAME value WITHOUT the scale is
+    # NOT admitted on that figure. A bare figure whose value is calc-backed is exempt (its
+    # provenance is the calc, not the span clause); "120 crore" ≡ "120 Cr" (both scaled) and
+    # a genuinely bare figure in BOTH claim and span are unaffected — neither has a
+    # span-scaled counterpart the claim leaves bare.
+    span_scaled_values = {value for value, _scale in span_scaled}
+    claim_scaled_values = {value for value, _scale in claim_scaled}
+    for figure in claim_typed:
+        if figure.kind != "":  # only a BARE claim figure can be under-specified
+            continue
+        if figure.value not in span_scaled_values:
+            continue  # the span does not scale-qualify this value → nothing to specify
+        if figure.value in claim_scaled_values:
+            continue  # the claim DOES carry the scale for this value (e.g. "120 crore")
+        if TypedFigure(value=figure.value, kind="") in calc_typed:
+            continue  # calc-backed bare figure is admitted on its calc provenance
+        return False
     return True
 
 

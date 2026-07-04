@@ -1300,3 +1300,134 @@ def test_grounding_coordinated_subject_claim_fails_closed(
     assert ga.abstained is True
     assert not ga.claims
     assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+# ── Batch V item 1: bare-vs-scaled under-specification (fail-closed) ───────────
+#
+# The scale-fidelity gate only fires when the CLAIM carries a scale, so a BARE claim
+# figure ("Revenue was 100") was admitted against a span that SCALE-QUALIFIES that same
+# value ("Revenue was 100 crore"): both carry the bare typed kind, so the typed gate
+# matched them. Dropping the scale is under-specified/misleading. The mirror gate now
+# fails closed on that case while keeping "120 crore"≡"120 Cr" and a genuinely-bare
+# claim-and-span figure surviving, and leaving calc-backed figures unaffected.
+
+
+def test_grounding_bare_claim_vs_scaled_span_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CRITICAL (batch V item 1): a lenient judge YES; the claim asserts a BARE '100'
+    while the cited span scale-qualifies that value ('Revenue was 100 crore'). Admitting
+    it drops the scale (under-specified/misleading), so the bare-vs-scaled gate DROPS."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "Revenue was 100 crore in FY23.")]
+    ga = grounding.ground_answer("Revenue was 100. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+def test_grounding_bare_claim_vs_bare_span_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (batch V item 1): a genuinely BARE figure in BOTH claim and span
+    SURVIVES — the span does not scale-qualify the value, so there is nothing the claim
+    leaves under-specified."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "The company operates 100 retail outlets.")]
+    ga = grounding.ground_answer("The company operates 100 retail outlets. [chunk-1]", results)
+
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+    assert ga.claims[0].verdict == SupportVerdict.supported
+
+
+def test_grounding_scaled_claim_vs_scaled_span_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (batch V item 1): scaled-vs-scaled is untouched — a '120 crore' claim
+    against a span that abbreviates '120 Cr' still SURVIVES (crore≡Cr via the scale
+    gate). The new bare-vs-scaled gate only bites a BARE claim figure."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "Revenue for the year was Rs. 120 Cr (FY23).")]
+    ga = grounding.ground_answer("Revenue was 120 crore in FY23. [chunk-1]", results)
+
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+    assert ga.claims[0].verdict == SupportVerdict.supported
+
+
+def test_grounding_bare_calc_backed_figure_vs_scaled_span_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (batch V item 1): a BARE claim figure whose value is CALC-BACKED is
+    exempt from the bare-vs-scaled gate — its provenance is the calc, not the span
+    clause. Claim 'The ratio is 100. [calc-0]' with a value-matching calc survives even
+    though the span scale-qualifies 100 ('100 crore'): the calc, not the span figure,
+    backs it."""
+    from decimal import Decimal
+
+    from app.models.numeric import CalcResult, Operation
+
+    _mock_complete(monkeypatch, "NO\n0.9")  # admitted via calc, not the judge
+    results = [_result("chunk-1", "Revenue was 100 crore in FY23.")]
+    calc = CalcResult(operation=Operation.expression, value=Decimal("100"), expression="x")
+    ga = grounding.ground_answer(
+        "The coverage count is 100. [chunk-1] [calc-0]",
+        results,
+        calc_results=[calc],
+    )
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+    calc_cites = [c for c in ga.claims[0].citations if c.source_class == SourceClass.calculation]
+    assert calc_cites and calc_cites[0].chunk_id == "calc-0"
+
+
+# ── Batch V item 3: the whole-span typed-figure membership gate is protected ───
+#
+# The typed-figure membership loop in ``_numbers_all_accounted`` is a deliberate
+# belt-and-braces layer (redundant with the clause gate, which also requires every claim
+# figure to be present). These tests PIN the combined behaviour so a future refactor that
+# silently deletes the membership loop is caught: a fabricated figure that is neither in
+# the span nor calc-backed must be rejected by ``_numbers_all_accounted`` regardless of
+# how the clause gate evolves.
+
+
+def test_grounding_typed_membership_gate_rejects_fabricated_figure() -> None:
+    """Batch V item 3: the whole-span typed-figure membership gate rejects a claim figure
+    that is neither present in the span nor calc-backed. Called directly on
+    ``_numbers_all_accounted`` (no LLM) so the membership contract is pinned independent of
+    the higher-level judge/abstention logic."""
+    # 999 appears in neither the span nor any referenced calc → rejected.
+    assert (
+        grounding._numbers_all_accounted(
+            "Revenue was 999 crore.",
+            span_text="Revenue was 100 crore in FY23.",
+            referenced_calcs=[],
+        )
+        is False
+    )
+    # The faithful figure (100, same scale) is accepted — the gate is not refusing all
+    # figures, only unaccounted ones.
+    assert (
+        grounding._numbers_all_accounted(
+            "Revenue was 100 crore.",
+            span_text="Revenue was 100 crore in FY23.",
+            referenced_calcs=[],
+        )
+        is True
+    )
+
+
+def test_grounding_typed_membership_gate_wrong_kind_rejected() -> None:
+    """Batch V item 3: the membership gate is unit-kind aware — a '%' claim figure is not
+    satisfied by a bare/scaled span figure of the same value. Pinned directly on
+    ``_numbers_all_accounted`` so the belt-and-braces kind check stays wired."""
+    assert (
+        grounding._numbers_all_accounted(
+            "Margin was 120%.",
+            span_text="EBITDA was 120 crore in FY23.",
+            referenced_calcs=[],
+        )
+        is False
+    )

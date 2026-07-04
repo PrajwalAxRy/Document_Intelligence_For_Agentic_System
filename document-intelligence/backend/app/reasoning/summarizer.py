@@ -22,6 +22,13 @@ Design contract (Draft2 §8b + Stage 9)
 - **Every substantive claim carries a citation** (``page``/``section`` via
   :class:`~app.models.summaries.CitedClaim`). A claim with no resolvable citation
   is dropped.
+- **The executive overview (``ExecutiveSummary.text``) is UNGROUNDED synthesis.**
+  Unlike per-section ``cited_claims``, the free-flowing whole-document overview is
+  surfaced verbatim from the LLM composition and is NOT run through the per-claim
+  ``_supported_by_pool`` gate (that would over-drop legitimate high-level prose that
+  reuses no single source claim). It is explicitly flagged via
+  :attr:`~app.models.summaries.ExecutiveSummary.overview_grounded` (always ``False``)
+  so no caller treats it as audited (batch V item 2).
 - **Citation coverage** (fraction of substantive claims that survived with a
   resolvable citation) is computed and surfaced on the
   :class:`~app.models.summaries.ExecutiveSummary` — this is the eval-slice metric.
@@ -425,6 +432,14 @@ def build_executive_summary(store: HierarchicalSummaryStore) -> ExecutiveSummary
     return ExecutiveSummary(
         doc_version=store.doc_version,
         text=overview,
+        # The overview is a whole-document SYNTHESIS surfaced verbatim from the LLM
+        # composition; unlike per-section ``cited_claims`` it is NOT run through the
+        # per-claim ``_supported_by_pool`` faithfulness/entailment gate (that would
+        # over-drop legitimate high-level prose that reuses no single source claim). It is
+        # therefore explicitly marked UNGROUNDED so no caller treats it as audited — the
+        # audited, citation-backed content lives in ``sections`` / ``cited_claims`` (batch
+        # V item 2).
+        overview_grounded=False,
         sections=sections,
         cited_claims=kept_claims,
         citation_coverage=coverage,
