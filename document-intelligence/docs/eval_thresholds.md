@@ -99,6 +99,7 @@ Comparison is **exact and unit-aware**. What this concretely catches:
 | Bare-figure substitution (`54%` → `55%`) | yes (both directions) |
 | Dropped gold figure (`54%` omitted) | yes (expected ⊆ candidate) |
 | Fabricated extra figure (`300%` invented) | yes (candidate ⊆ evidence) |
+| Fabricated NEGATIVE extra figure (`down -12% from expected`) | yes (the leading `-` sign is part of the figure, so `-12%` ≠ `12%` and an invented negative is caught; a `-` inside a model name like `text-embedding-3` is still not a sign) |
 | Unit-suffixed corruption (`768d` → `111d`, `40pp` → `9pp`) | yes (units are extracted and matched exactly) |
 | Bare vs percent (candidate `54` vs gold `54%`) | yes (a bare number is not the same claim as a percentage) |
 | Date-day substitution (`December 20th` → `December 25th`) | yes (the ordinal day `20th` is extracted and matched exactly; the year is a separate figure) |

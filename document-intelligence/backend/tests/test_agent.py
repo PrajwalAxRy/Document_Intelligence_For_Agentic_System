@@ -590,6 +590,22 @@ def test_search_bm25_signals_degraded_when_index_absent(ctx: ToolContext) -> Non
     assert get_metrics().retrieval_degraded_total == 1
 
 
+def test_search_tables_signals_degraded_when_index_absent(ctx: ToolContext) -> None:
+    """Batch O finding 4: search_tables' no-index chunk_map fallback must surface a
+    degraded signal, symmetric with search_bm25. The unscored scan is a degraded
+    retrieval path, not a confident table hit, so it must bump the retrieval_degraded
+    metric and mark ``degraded=True`` even though it still returns any table chunks."""
+    from app.core.metrics import get_metrics
+
+    get_metrics().reset()
+    ctx.bm25_index = None
+
+    out = tools_mod.search_tables(ctx, query="revenue")
+
+    assert out.degraded is True
+    assert get_metrics().retrieval_degraded_total == 1
+
+
 def test_agent_run_surfaces_retrieval_degraded(
     monkeypatch: pytest.MonkeyPatch, ctx: ToolContext
 ) -> None:

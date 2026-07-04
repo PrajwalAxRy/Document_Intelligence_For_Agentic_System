@@ -551,6 +551,55 @@ def test_grounding_worded_magnitude_present_in_span_survives(
     assert len(ga.claims) == 1
 
 
+# ── Finding 1 (batch O): scale-word abbreviations must not drop faithful figures ──
+
+
+def test_grounding_spelled_scale_matches_abbreviated_span_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch O finding 1: the worded gate USED to do raw containment of the spelled
+    scale word 'crore', so 'Revenue was 120 crore' was wrongly dropped against a span
+    that abbreviates 'Rs. 120 Cr' (source abbreviates; LLM spells out — the common
+    direction). The scale-fidelity gate reconciles crore≡Cr, so the faithful figure
+    now SURVIVES instead of the whole answer falsely abstaining."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "Revenue for the year was Rs. 120 Cr (FY23).")]
+    ga = grounding.ground_answer("Revenue was 120 crore in FY23. [chunk-1]", results)
+
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+
+
+def test_grounding_scale_mismatch_still_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion: excluding scale WORDS from the worded gate must NOT weaken scale
+    fidelity. '120 crore' against a span stating '120 lakh' is a 100x magnitude error
+    and is still DROPPED by the scale-fidelity gate (crore != lakh)."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "Revenue for the year was Rs. 120 lakh (FY23).")]
+    ga = grounding.ground_answer("Revenue was 120 crore in FY23. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+def test_grounding_worded_count_fabrication_still_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion: a genuine COUNT-word fabrication is still caught. 'five directors'
+    against a span that names no 'five' is dropped — count words remain under the
+    worded presence-in-span gate even though scale words were removed from it."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "The board comprises seven directors as of FY23.")]
+    ga = grounding.ground_answer("The board has five directors. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
 # ── Finding 4: bare calendar years / quarters are not accounted-for figures ────
 
 

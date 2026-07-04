@@ -279,6 +279,12 @@ def search_tables(ctx: ToolContext, *, query: str, top_k: int = 8) -> ToolOutput
     from app.retrieval.sparse import bm25_search
 
     if ctx.bm25_index is None:
+        # Symmetric with search_bm25: falling back to an unscored chunk_map scan
+        # when the sparse index is absent is a degraded retrieval path, not a clean
+        # result. Emit degraded (metric + warning + flag) so a masked co-primary
+        # outage is observable rather than read as a confident table hit.
+        get_metrics().record_retrieval_degraded()
+        log.warning("search_tables_degraded", reason="no bm25 index")
         table_chunks = [
             SearchResult.from_chunk(c, score=0.0, source="tables")
             for c in ctx.chunk_map.values()
@@ -288,6 +294,7 @@ def search_tables(ctx: ToolContext, *, query: str, top_k: int = 8) -> ToolOutput
             results=table_chunks,
             text=_render_results(table_chunks),
             provenance_summary=_provenance_summary(table_chunks),
+            degraded=True,
         )
     raw = bm25_search(query, ctx.bm25_index, ctx.chunk_map, top_k=top_k * 3)
     results = [r for r in raw if r.metadata.content_type == ChunkType.table][:top_k]

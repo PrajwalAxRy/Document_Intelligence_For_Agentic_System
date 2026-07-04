@@ -43,6 +43,7 @@ from app.models.summaries import (
     Summary,
 )
 from app.reasoning.numeric_text import numeric_literals, strip_fiscal_years
+from app.reasoning.units import parse_scale
 
 logger = get_logger(__name__)
 
@@ -218,6 +219,15 @@ def _anchor_tokens(text: str) -> set[str]:
     Fiscal-year tokens are stripped first (finding 3) so ``fy23`` is never treated
     as a subject/label anchor — periods are handled separately by
     :func:`_fiscal_periods`.
+
+    Scale words (crore/Cr/lakh/Lac/million/mn/billion/bn/thousand) are EXCLUDED from
+    the anchor set (finding 2): treating a spelled-out scale word as a required
+    subject/label anchor would wrongly drop a faithful composed claim "Revenue was
+    120 crore" against a source "Revenue was 120 Cr" (source abbreviates; the composer
+    spells out). Scale fidelity is reconciled by :func:`app.reasoning.units.parse_scale`
+    (shared vocabulary — crore≡Cr, lakh≡Lac, mn/bn), so dropping scale words here does
+    not weaken the number↔label association: the number and its metric label still
+    have to co-occur in one clause.
     """
     words = strip_fiscal_years(_normalize(text)).split()
     anchors: set[str] = set()
@@ -226,6 +236,10 @@ def _anchor_tokens(text: str) -> set[str]:
         if not stripped or stripped in _STOPWORDS:
             continue
         if _NUMBER_RE.fullmatch(stripped):
+            continue
+        # A pure scale token (crore/Cr/lakh/Lac/mn/bn/thousand) is not a metric label;
+        # excluding it lets spelled-vs-abbreviated variants of the same figure match.
+        if parse_scale(stripped) is not None:
             continue
         anchors.add(stripped)
     return anchors

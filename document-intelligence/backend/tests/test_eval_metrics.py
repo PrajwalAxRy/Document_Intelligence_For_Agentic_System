@@ -443,6 +443,51 @@ def test_two_way_bare_number_does_not_satisfy_percentage_gold() -> None:
     assert "54" in fabricated
 
 
+# ── Negative / hyphen-prefixed figures (batch O finding 3) ──────────────────────
+
+
+def test_negative_figures_are_extracted() -> None:
+    """Batch O finding 3: a NEGATIVE figure is a claim and its sign is part of it.
+    Previously the leading look-behind dropped any figure preceded by '-', so a
+    fabricated '-12%' was invisible to the gate."""
+    assert _numbers("down -12% from expected") == {"-12%"}
+    assert _numbers("a swing of -40%") == {"-40%"}
+    assert _numbers("EBITDA of -5cr") == {"-5cr"}
+    # The sign makes a negative figure distinct from its positive twin.
+    assert _numbers("-12%") != _numbers("12%")
+
+
+def test_negative_sign_not_confused_with_identifier_hyphen() -> None:
+    """The sign fix must NOT re-introduce identifier digits. A '-' inside a model
+    name is preceded by an alnum char, so it is not a sign and its digit stays
+    suppressed (no false positive)."""
+    assert _numbers("text-embedding-3") == set()
+    assert _numbers("text-embedding-3-small") == set()
+    assert _numbers("voyage-finance-2") == set()
+    # A thousands-separated figure is unaffected.
+    assert _numbers("1,024 tokens") == {"1024"}
+
+
+def test_fabricated_negative_figure_fails_two_way_gate() -> None:
+    """A FABRICATED negative extra figure now FAILS the per-item gate: '54% overall
+    accuracy (down -12% from expected)' invents '-12%', absent from gold/context."""
+    gold = "54% overall accuracy."
+    candidate = "54% overall accuracy (down -12% from expected)."
+    ok, missing, fabricated = numeric_fidelity_two_way(gold, candidate, context=None)
+    assert not ok
+    assert not missing  # gold's 54% is reproduced
+    assert "-12%" in fabricated
+
+
+def test_faithful_negative_figure_passes_two_way_gate() -> None:
+    """A faithful negative figure grounded in gold/context is allowed (not dropped
+    over its sign)."""
+    gold = "Margins fell by -40% year on year."
+    candidate = "Margins fell by -40% year on year."
+    ok, missing, fabricated = numeric_fidelity_two_way(gold, candidate)
+    assert ok, (missing, fabricated)
+
+
 # ── Ordinal day + currency-symbol extraction (finding 2) ────────────────────────
 
 

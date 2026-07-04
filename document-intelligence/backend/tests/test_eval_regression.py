@@ -289,6 +289,26 @@ class TestGenerationGate:
         assert {c.slice_name for c in numeric_failures} == {"fact-003"}
         assert "300%" in numeric_failures[0].reason
 
+    def test_generation_gate_bites_on_fabricated_negative_number(self, golden) -> None:  # type: ignore[no-untyped-def]
+        """BATCH O FINDING 3: a FABRICATED NEGATIVE extra figure must FAIL the gate.
+        Previously the leading look-behind dropped any figure preceded by '-', so a
+        fabricated '-12%' was invisible and the item PASSED on token overlap. The sign
+        is now part of the figure, so the invented negative is caught.
+
+        We change fact-003 to "54% overall accuracy (down -12% from expected)." — the
+        gold "54%" is intact, but "-12%" is fabricated.
+        """
+        fixture = copy.deepcopy(gate_mod.load_recorded_generation())
+        target = next(r for r in fixture["records"] if r["item_id"] == "fact-003")
+        target["predicted_answer"] = "54% overall accuracy (down -12% from expected)."
+
+        result = gate_mod.evaluate_generation_gate(golden, fixture)
+        assert not result.passed, gate_mod.format_gate_table(result)
+        numeric_failures = [c for c in result.failures if c.metric == "numeric_fidelity"]
+        assert numeric_failures, "expected a per-item numeric_fidelity failure"
+        assert {c.slice_name for c in numeric_failures} == {"fact-003"}
+        assert "-12%" in numeric_failures[0].reason
+
     def test_generation_gate_bites_on_unit_suffixed_corruption(self, golden) -> None:  # type: ignore[no-untyped-def]
         """FINDING 2: corrupting a UNIT-SUFFIXED figure must FAIL the gate.
         synthesis-008's gold answer asserts "1024d ... 768d"; previously these

@@ -160,13 +160,21 @@ _NUMBER_SCAN_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
 # far downstream is not spuriously bound to an earlier bare number.
 _SCALE_WINDOW = 12
 
-# Number-word vocabulary (finding 3). Presence of any of these in a claim means the
-# claim asserts a worded magnitude the digit-only gate would miss entirely; we then
-# require the same worded phrase (or its digits) to appear in the cited span. We do
-# NOT parse words→values (deliberately simple, fail-closed): presence-in-span is the
-# gate. ``hundred/thousand/lakh/crore/million/billion`` are magnitude words; the
-# units of ``lakh/crore/million/billion`` overlap the scale vocab, which is fine —
-# the two gates are complementary and both fail-closed.
+# Count-word vocabulary (finding 1). Presence of any of these in a claim means the
+# claim asserts a worded COUNT the digit-only gate would miss entirely (e.g. "five
+# directors"); we then require the same worded token to appear in the cited span. We
+# do NOT parse words→values (deliberately simple, fail-closed): presence-in-span is
+# the gate.
+#
+# CRITICAL (finding 1): magnitude/SCALE words (hundred/thousand/lakh/crore/million/
+# billion and their abbreviations Cr/Lac/mn/bn/…) are DELIBERATELY EXCLUDED from this
+# worded gate. Scale fidelity is already enforced separately by :func:`_scaled_literals`
+# / :func:`app.reasoning.units.parse_scale`, which correctly reconciles crore≡Cr,
+# lakh≡Lac, million≡mn, billion≡bn. A raw word-set containment gate that included the
+# fully-spelled scale words would WRONGLY drop a faithful claim "120 crore" against a
+# span "120 Cr" (the source abbreviates; the LLM spells out — the most common phrasing
+# direction). So only TRUE COUNT WORDS live here; the scale gate catches crore-vs-lakh
+# mismatches without this false drop.
 _NUMBER_WORDS: frozenset[str] = frozenset(
     {
         "one",
@@ -196,12 +204,6 @@ _NUMBER_WORDS: frozenset[str] = frozenset(
         "seventy",
         "eighty",
         "ninety",
-        "hundred",
-        "thousand",
-        "lakh",
-        "crore",
-        "million",
-        "billion",
     }
 )
 _WORD_RE = re.compile(r"[a-z]+", re.IGNORECASE)
@@ -233,11 +235,13 @@ def _scaled_literals(text: str) -> set[tuple[Decimal, Scale]]:
 
 
 def _number_words(text: str) -> set[str]:
-    """The set of magnitude number-words present in ``text`` (finding 3).
+    """The set of worded COUNTS present in ``text`` (finding 1).
 
-    Case-insensitive, fiscal-years stripped first for consistency. Returns e.g.
-    ``{"five", "hundred", "crore"}`` for "five hundred crore". Used only to detect
-    that a claim asserts a worded magnitude; verification is presence-in-span.
+    Case-insensitive, fiscal-years stripped first for consistency. Returns only true
+    count words — e.g. ``{"five"}`` for "five directors"; scale words (crore/Cr/lakh/…)
+    are NOT in :data:`_NUMBER_WORDS` and never appear here (scale fidelity is handled
+    by :func:`_scaled_literals`). Used only to detect that a claim asserts a worded
+    count; verification is presence-in-span.
     """
     source = strip_fiscal_years(text).lower()
     return {w for w in _WORD_RE.findall(source) if w in _NUMBER_WORDS}
@@ -336,13 +340,19 @@ def _numbers_all_accounted(
     the span → not accounted → drop. Scale vocabulary is reused from
     :mod:`app.reasoning.units`.
 
-    Worded magnitudes (finding 3)
-    -----------------------------
-    ``_numeric_tokens`` only sees digits, so "five hundred crore" yields an empty
-    numeric set and would sail through. When the claim contains number-words, we
-    require each of those worded tokens to also appear in the cited span text — a
-    presence-in-span (not word→value) gate, fail-closed. A worded magnitude absent
-    from the span drops the claim.
+    Worded counts (finding 1)
+    -------------------------
+    ``_numeric_tokens`` only sees digits, so a worded count like "five directors"
+    yields an empty numeric set and would sail through. When the claim contains a
+    worded COUNT (one…ninety), we require each such token to also appear in the cited
+    span text — a presence-in-span (not word→value) gate, fail-closed. A worded count
+    absent from the span drops the claim.
+
+    Scale WORDS (crore/Cr/lakh/Lac/million/mn/billion/bn) are deliberately NOT gated
+    here: the scale-fidelity gate above already reconciles their abbreviations via
+    :func:`app.reasoning.units.parse_scale`, so a faithful "120 crore" claim against a
+    span "120 Cr" survives instead of being falsely dropped on a spelled-vs-abbreviated
+    mismatch.
     """
     span_nums = _numeric_tokens(span_text)
     calc_values = {c.value for c in referenced_calcs}

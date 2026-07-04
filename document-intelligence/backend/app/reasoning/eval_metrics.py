@@ -135,9 +135,21 @@ _TOKEN_RE = re.compile(r"[a-z0-9]+(?:[.,][0-9]+)?%?", re.IGNORECASE)
 # Two distinct concerns are separated:
 #   * Identifier / model-name digits (the "2" in "finance-2", the "3" in
 #     "text-embedding-3-small") are NOT numeric claims and must never be extracted.
-#     The leading look-behind ``(?<![A-Za-z0-9\-])`` drops any digit that is
-#     preceded by a letter, digit, or hyphen — which covers hyphenated model names
-#     ("text-embedding-3", "voyage-finance-2") because their digit follows a "-".
+#     The leading look-behind ``(?<![A-Za-z0-9\-])`` anchors the WHOLE figure (its
+#     optional sign, else its first digit) at a boundary that is neither alphanumeric
+#     nor a hyphen — which covers hyphenated model names ("text-embedding-3",
+#     "voyage-finance-2") because their digit follows a "-".
+#   * A NEGATIVE / hyphen-prefixed figure ("-12%", "-40%") IS a claim, and its sign
+#     is part of the figure (finding 3): "-12%" is a different financial claim from
+#     "12%", so a FABRICATED negative extra figure must be visible to the gate. The
+#     optional leading ``-`` is captured (into the normalised figure via
+#     :func:`_split_unit`) ONLY when the whole figure sits at a boundary — a bare
+#     minus after whitespace/paren/start is a sign, while the "-" inside
+#     "text-embedding-3" is not (its "-" is preceded by "g", so the boundary
+#     look-behind refuses to start a figure at either the "-" or the trailing digit).
+#     Consequence: a numeric range like "2-9999" extracts only its lower bound "2"
+#     (the "9999" follows an alnum-adjacent "-" and is treated as identifier-like);
+#     this is a conservative under-extraction, never a false positive.
 #   * Unit-suffixed FIGURES ("768d", "40pp", "12bps", "40%", "3.5x") ARE claims.
 #     We capture the value together with a recognised short unit token so the
 #     figure is extracted (and the unit is preserved, keeping "40" != "40pp" and
@@ -185,7 +197,7 @@ _CUR_ALT = f"[{re.escape(_CURRENCY_SYMBOLS)}]"
 # its percent sign ("54 %") extracts the same figure as "54%" — otherwise the
 # gate's strict %-distinction would false-positive on spaced-percent evidence.
 _NUMERIC_RE = re.compile(
-    rf"(?<![A-Za-z0-9\-])(?:{_CUR_ALT})?\d[\d,]*(?:\.\d+)?"
+    rf"(?<![A-Za-z0-9\-])-?(?:{_CUR_ALT})?\d[\d,]*(?:\.\d+)?"
     rf"(?: ?(?:{_UNIT_ALT}))?(?![A-Za-z0-9])"
 )
 
@@ -207,10 +219,17 @@ def _split_unit(literal: str) -> tuple[str, str, str]:
 
     e.g. ``"768d" -> ("", "768", "d")``, ``"40%" -> ("", "40", "%")``,
     ``"$0.01" -> ("$", "0.01", "")``, ``"₹40cr" -> ("₹", "40", "cr")``,
-    ``"20th" -> ("", "20", "th")``, ``"54 %" -> ("", "54", "%")``.
-    A leading currency symbol is captured; thousands separators, any inner space
-    before the unit, and a stray trailing ``.`` are stripped from the core.
+    ``"20th" -> ("", "20", "th")``, ``"54 %" -> ("", "54", "%")``,
+    ``"-12%" -> ("", "-12", "%")``, ``"-40" -> ("", "-40", "")``.
+    A leading ``-`` sign (finding 3) is kept as part of the numeric core so a negative
+    figure stays distinct from its positive twin ("-12%" != "12%"). A leading currency
+    symbol is captured; thousands separators, any inner space before the unit, and a
+    stray trailing ``.`` are stripped from the core.
     """
+    sign = ""
+    if literal.startswith("-"):
+        sign = "-"
+        literal = literal[1:]
     currency = ""
     if literal and literal[0] in _CURRENCY_SYMBOLS:
         currency = literal[0]
@@ -221,7 +240,7 @@ def _split_unit(literal: str) -> tuple[str, str, str]:
             unit = u
             literal = literal[: -len(u)]
             break
-    core = literal.replace(",", "").strip().rstrip(".")
+    core = sign + literal.replace(",", "").strip().rstrip(".")
     return currency, core, unit
 
 

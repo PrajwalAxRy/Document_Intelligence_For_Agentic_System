@@ -684,6 +684,66 @@ def test_summarization_metric_swap_on_grouped_figure_still_dropped(
     assert "Profit was 1,200 crore." in dropped
 
 
+# ── Finding 2 (batch O): abbreviated-vs-spelled scale words must not drop figures ──
+
+
+def test_summarization_spelled_scale_matches_abbreviated_source_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch O finding 2: the anchor-token gate USED to require the spelled scale word
+    'crore' as an anchor, so a composed 'Revenue was 120 crore' was wrongly DROPPED
+    against a source 'Revenue was 120 Cr' (source abbreviates; composer spells out).
+    Excluding scale words from the anchor set (reconciled by units.parse_scale, crore≡Cr)
+    lets the faithful figure SURVIVE."""
+    store = _grouped_figure_store("Revenue was 120 Cr in FY23.")
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Financials.",
+                "cited_claims": [
+                    {"text": "Revenue was 120 crore in FY23.", "page": 42, "section": "Financials"},
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(store)
+    assert "Revenue was 120 crore in FY23." in {c.text for c in exec_summary.cited_claims}
+    assert not exec_summary.dropped_claims
+
+
+def test_summarization_metric_swap_survives_scale_relaxation_still_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (finding 2): relaxing SCALE words must not weaken the metric-swap gate.
+    Source bundles two metrics sharing a figure ('Revenue was 120 Cr and profit was 20
+    Cr'); a swap ('Profit was 120 crore') still DROPS because the metric LABEL anchor
+    ('profit') does not co-occur with 120 in the revenue clause."""
+    store = _grouped_figure_store("Revenue was 120 Cr and profit was 20 Cr.")
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Financials.",
+                "cited_claims": [
+                    {"text": "Profit was 120 crore.", "page": 42, "section": "Financials"},
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(store)
+    kept = {c.text for c in exec_summary.cited_claims}
+    dropped = {c.text for c in exec_summary.dropped_claims}
+    assert "Profit was 120 crore." not in kept
+    assert "Profit was 120 crore." in dropped
+
+
 def test_summarization_clause_split_preserves_grouped_and_decimal() -> None:
     """Direct (finding 1): the clause splitter no longer breaks on a ``.``/``,`` that
     sits between digits, while genuine sentence/coordination boundaries still split."""
