@@ -17,10 +17,13 @@ over golden set v0.2 and asserts:
      quality regression (not just empty output) is caught rather than silently
      accepted. An empty-output degrade is also checked as a second, coarser case.
 
-Generation faithfulness / citation-generation floors are NOT enforced here: they
-require a live LLM and live in the offline/nightly job (see docs/eval_thresholds.md,
-"CI note"). The PR gate enforces retrieval + harness-completes only, so it is fast
-and hermetic.
+The **hermetic generation gate** IS enforced here too (:class:`TestGenerationGate`):
+it scores the committed recorded-reference fixture with the deterministic scorer and
+asserts (a) a per-ITEM numeric-fidelity check — a SINGLE corrupted financial figure
+in a SINGLE item fails the gate — and (b) the per-slice generation floors. What is
+NOT enforced anywhere is a LIVE-LLM generation eval (the real agent answering
+end-to-end); that requires a live key and is a pending manual/nightly step (see
+docs/eval_thresholds.md, "Live-LLM generation eval").
 
 A **session-scoped** fixture builds the BM25 index + chunk_map once and runs the
 full report a single time; every assertion reuses that report so the gate is fast.
@@ -225,13 +228,55 @@ class TestGenerationGate:
         assert not result.passed
         assert "citation_correctness" in {c.metric for c in result.failures}
 
-    def test_generation_gate_bites_on_corrupted_numbers(self, golden) -> None:  # type: ignore[no-untyped-def]
-        """A regression that fabricates/corrupts numbers must FAIL the gate via the
-        numeric-fidelity hardening of faithfulness — not just token overlap."""
+    def test_generation_gate_bites_on_single_corrupted_number(self, golden) -> None:  # type: ignore[no-untyped-def]
+        """PER-ITEM TEETH: corrupting ONE financial figure in ONE item must FAIL the
+        gate, even though the slice-average faithfulness barely moves (the numeric
+        error is diluted across the slice). This is the core of finding G-1: the gate
+        must not let a single fabricated number through.
+
+        We flip fact-003's "54%" to "55%" — a realistic single-figure corruption —
+        and assert the gate fails with a per-item numeric_fidelity failure attributed
+        to exactly that item, while the slice-average faithfulness floor alone would
+        have PASSED it.
+        """
+        fixture = copy.deepcopy(gate_mod.load_recorded_generation())
+        target = next(r for r in fixture["records"] if r["item_id"] == "fact-003")
+        assert "54" in (target["predicted_answer"] or "")
+        target["predicted_answer"] = "55% overall accuracy."
+
+        # The per-slice faithfulness AVERAGE would still clear its floor (proving the
+        # average is NOT what catches this) — the per-item check is what bites.
+        scored = gate_mod.score_recorded_generation(golden, fixture)
+        factual_faith = scored["factual"]["faithfulness"]
+        assert factual_faith is not None
+        assert factual_faith >= gate_mod.GENERATION_FLOORS["factual"]["faithfulness"], (
+            "slice-average faithfulness should still pass — a single wrong number is "
+            "diluted; the per-item check must be what bites"
+        )
+
+        result = gate_mod.evaluate_generation_gate(golden, fixture)
+        assert not result.passed, gate_mod.format_gate_table(result)
+        numeric_failures = [c for c in result.failures if c.metric == "numeric_fidelity"]
+        assert numeric_failures, "expected a per-item numeric_fidelity failure"
+        assert {c.slice_name for c in numeric_failures} == {"fact-003"}
+
+    def test_generation_gate_passes_baseline_numeric_fidelity(self, golden) -> None:  # type: ignore[no-untyped-def]
+        """Passing-baseline case: the committed reference fixture reproduces every gold
+        figure exactly, so no per-item numeric_fidelity check fails."""
+        checks = gate_mod.check_numeric_fidelity_per_item(
+            golden, gate_mod.load_recorded_generation()
+        )
+        assert checks, "expected at least one numeric item to be checked"
+        failed = [c for c in checks if not c.passed]
+        assert not failed, f"baseline numeric fidelity should be clean, got: {failed}"
+
+    def test_generation_gate_bites_on_all_digits_corrupted(self, golden) -> None:  # type: ignore[no-untyped-def]
+        """Coarser case retained: corrupting EVERY digit must also fail (belt and
+        braces alongside the single-number case above)."""
         fixture = copy.deepcopy(gate_mod.load_recorded_generation())
         for rec in fixture["records"]:
             if rec.get("predicted_answer"):
                 rec["predicted_answer"] = re.sub(r"\d", "9", rec["predicted_answer"])
         result = gate_mod.evaluate_generation_gate(golden, fixture)
         assert not result.passed
-        assert "faithfulness" in {c.metric for c in result.failures}
+        assert "numeric_fidelity" in {c.metric for c in result.failures}

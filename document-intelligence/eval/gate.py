@@ -15,12 +15,22 @@ What the gate enforces (hermetic PR gate — both parts run on every PR):
     report exists with all items scored), and per-slice AND overall retrieval
     metrics (recall@k, precision@k, mrr@k) are ``>= baseline - tolerance`` (no
     silent drift) AND ``>= documented floor`` (:data:`RETRIEVAL_FLOORS`).
-  * **Generation** (:func:`evaluate_generation_gate`): the committed recorded
-    reference outputs (``eval/fixtures/recorded_generation_v0.2.json``), scored by
-    the DETERMINISTIC scorer, clear the per-slice generation floors
-    (:data:`GENERATION_FLOORS`) — faithfulness (numeric-hardened),
-    answer_relevance, citation_correctness. This catches dropped citations, a
-    fabricated/corrupted number, or a weakened scorer, all without a live LLM.
+  * **Generation** (:func:`evaluate_generation_gate`): a hermetic
+    fixture-integrity + numeric-fidelity gate over the committed recorded
+    reference outputs (``eval/fixtures/recorded_generation_v0.2.json``). It has
+    two signals:
+      - a **per-item numeric-fidelity** check (the teeth): every answerable item
+        whose gold answer asserts a figure must have that exact figure reproduced
+        by the recorded answer, so a SINGLE corrupted financial number fails the
+        build — independent of any slice average;
+      - the per-slice generation floors (:data:`GENERATION_FLOORS`) as a secondary
+        signal. On the committed reference fixture the recorded answer/spans ARE
+        the gold answer/spans, so answer_relevance and citation_correctness are
+        1.0 by construction — they are fixture-INTEGRITY checks (they only move if
+        the committed fixture is hand-edited), NOT live generation-quality
+        measures. The faithfulness floor still catches a broadly weakened scorer.
+    Live generation-quality measurement requires a live-LLM run (see below), which
+    is not built/enforced in CI.
 
 What it intentionally does NOT enforce here:
   * A LIVE-LLM generation eval (the real agent answering end-to-end). That needs
@@ -57,14 +67,17 @@ RETRIEVAL_FLOORS: dict[str, dict[str, float]] = {
 _GATED_METRICS = ("recall_at_k", "precision_at_k", "mrr_at_k")
 
 # Per-slice documented floors for the HERMETIC generation gate (Milestone 6.3),
-# mirroring docs/eval_thresholds.md § "Generation gate (hermetic)". These are
-# enforced against RECORDED generation outputs scored by the deterministic
-# scorer (no live LLM), so a generation regression — dropped citations, a
-# corrupted/fabricated number, or a weakened faithfulness scorer — fails the
-# build. faithfulness floors are set below the reference (whose long synthesis
-# answers legitimately reason beyond a single excerpt); citation_correctness and
-# answer_relevance are the sharp signals. not_in_doc is scored on correct
-# abstention (all three collapse to 1.0 iff abstained).
+# mirroring docs/eval_thresholds.md § "Generation gate (hermetic)". These are the
+# SECONDARY signal of the generation gate (the primary teeth are the per-item
+# numeric-fidelity check, above). They are enforced against RECORDED generation
+# outputs scored by the deterministic scorer (no live LLM). faithfulness floors
+# are set below the reference (whose synthesis answers legitimately reason beyond
+# a single excerpt). NOTE: on the committed reference fixture the recorded
+# answer/spans ARE the gold answer/spans, so answer_relevance and
+# citation_correctness are 1.0 BY CONSTRUCTION — they are fixture-integrity checks
+# (they move only if the committed fixture is hand-edited, e.g. citations dropped),
+# NOT live generation-quality measures. not_in_doc is scored on correct abstention
+# (all three collapse to 1.0 iff abstained).
 GENERATION_FLOORS: dict[str, dict[str, float]] = {
     "factual": {"faithfulness": 0.45, "answer_relevance": 0.85, "citation_correctness": 0.90},
     "table": {"faithfulness": 0.50, "answer_relevance": 0.85, "citation_correctness": 0.90},
@@ -73,6 +86,15 @@ GENERATION_FLOORS: dict[str, dict[str, float]] = {
 }
 
 _GATED_GEN_METRICS = ("faithfulness", "answer_relevance", "citation_correctness")
+
+# Per-item numeric-fidelity: independent of the slice-average faithfulness floor,
+# EVERY answerable golden item whose EXPECTED answer asserts a financial figure must
+# have that exact figure reproduced by the recorded/candidate answer. This is the
+# gate's real teeth: a single corrupted number in a single item fails the build even
+# though the per-slice faithfulness AVERAGE would barely move (numeric error diluted
+# across the slice). Percentage-boundary matching ("40" ~ "40 %") is honoured so a
+# faithful answer that drops/keeps the "%" is not falsely failed.
+_NUMERIC_FIDELITY_FLOOR = 1.0
 
 
 @dataclass
@@ -259,14 +281,95 @@ def score_recorded_generation(
     return out
 
 
-def evaluate_generation_gate(golden: GoldenSet, fixture: dict | None = None) -> GateResult:
-    """Hermetic generation-faithfulness gate over recorded outputs (M6.3, option a).
+def check_numeric_fidelity_per_item(golden: GoldenSet, fixture: dict) -> list[MetricCheck]:
+    """Per-ITEM numeric-fidelity check — the gate's teeth against a single wrong figure.
 
-    Scores the committed recorded-generation fixture with the deterministic scorer
-    and checks each per-slice generation metric against :data:`GENERATION_FLOORS`.
-    ``.passed`` is ``True`` iff every gated (slice, metric) is at/above its floor.
-    A dropped citation, a corrupted number (caught by numeric fidelity), or a
-    weakened scorer pulls a metric below its floor and fails the gate.
+    For every answerable golden item whose EXPECTED answer contains a numeric literal,
+    the recorded/candidate ``predicted_answer`` must reproduce EVERY one of those
+    figures exactly (matching across the ``%`` boundary). Unlike the slice-average
+    faithfulness floor, this is charged per item, so corrupting a single financial
+    figure in a single answer fails the gate instead of being diluted across the
+    slice. Abstaining on an answerable numeric item is also a failure (nothing to
+    reconcile → 0.0). Items whose expected answer asserts no number are not checked.
+
+    Returns one :class:`MetricCheck` per checked item (``metric="numeric_fidelity"``,
+    ``slice_name`` == the item id) so a failure is attributable to the exact item.
+    """
+    from app.reasoning.eval_metrics import _numbers, _numeric_fidelity  # hermetic helpers
+
+    by_id = {i.id: i for i in golden.items}
+    rec_by_id = {r["item_id"]: r for r in fixture.get("records", [])}
+
+    checks: list[MetricCheck] = []
+    for item_id, item in by_id.items():
+        # not_in_doc / non-answerable items carry no expected figure to reconcile.
+        if item.category.value == "not_in_doc":
+            continue
+        expected_nums = _numbers(item.expected_answer)
+        if not expected_nums:
+            continue  # no numeric claim in the gold answer → nothing to enforce
+
+        rec = rec_by_id.get(item_id)
+        candidate = (rec or {}).get("predicted_answer")
+        abstained = bool((rec or {}).get("abstained"))
+
+        # The candidate must reproduce every gold figure. Reuse the same numeric
+        # matcher the faithfulness hardening uses, but score the CANDIDATE ANSWER
+        # against the EXPECTED ANSWER's figures (not against the excerpt), so a
+        # fabricated/corrupted figure in the answer is caught directly.
+        if abstained or not candidate:
+            fidelity: float | None = 0.0
+        else:
+            fidelity = _numeric_fidelity(item.expected_answer, candidate)
+            # _numeric_fidelity returns None only when expected has no numbers, which
+            # we already excluded above; guard defensively anyway.
+            if fidelity is None:  # pragma: no cover - excluded by the guard above
+                continue
+
+        passed = fidelity >= _NUMERIC_FIDELITY_FLOOR
+        reason = ""
+        if not passed:
+            if abstained or not candidate:
+                reason = "answerable numeric item abstained/empty"
+            else:
+                missing = sorted(expected_nums - _numbers(candidate))
+                reason = f"expected figure(s) {missing} not reproduced in answer"
+        checks.append(
+            MetricCheck(
+                slice_name=item_id,
+                metric="numeric_fidelity",
+                actual=round(fidelity, 4),
+                baseline=None,
+                floor=_NUMERIC_FIDELITY_FLOOR,
+                tolerance=0.0,
+                passed=passed,
+                reason=reason,
+            )
+        )
+    return checks
+
+
+def evaluate_generation_gate(golden: GoldenSet, fixture: dict | None = None) -> GateResult:
+    """Hermetic generation gate over recorded outputs (M6.3, option a).
+
+    Two independent signals, both hermetic (deterministic scorer, no LLM):
+
+      1. **Per-item numeric fidelity** (:func:`check_numeric_fidelity_per_item`) —
+         the gate's teeth. Every answerable item whose gold answer asserts a figure
+         must have that exact figure reproduced by the recorded answer. A single
+         corrupted financial number fails the gate, independent of any average.
+
+      2. **Per-slice generation floors** (:data:`GENERATION_FLOORS`) — the secondary
+         signal. The recorded fixture, scored deterministically and aggregated per
+         slice, must clear each floor (faithfulness, answer_relevance,
+         citation_correctness). On the committed reference fixture answer_relevance
+         and citation_correctness are 1.0 by construction (the recorded answer/spans
+         ARE the gold answer/spans), so they are fixture-INTEGRITY checks that only
+         move if the committed fixture is hand-edited — not live generation-quality
+         measures. The faithfulness floor still catches a broadly weakened scorer.
+
+    ``.passed`` is ``True`` iff every per-item numeric check AND every per-slice
+    floor holds.
     """
     fix = fixture if fixture is not None else load_recorded_generation()
     scored = score_recorded_generation(golden, fix)
@@ -276,6 +379,14 @@ def evaluate_generation_gate(golden: GoldenSet, fixture: dict | None = None) -> 
         result.passed = False
         result.notes.append("no recorded generation outputs scored")
 
+    # (1) Per-item numeric-fidelity teeth (checked first so a single wrong figure is
+    #     surfaced clearly at the top of the failure list).
+    for check in check_numeric_fidelity_per_item(golden, fix):
+        result.checks.append(check)
+        if not check.passed:
+            result.passed = False
+
+    # (2) Per-slice generation floors (secondary signal).
     for slice_name in sorted(GENERATION_FLOORS):
         floors = GENERATION_FLOORS[slice_name]
         metrics = scored.get(slice_name, {})

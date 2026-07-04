@@ -64,47 +64,70 @@ Real hermetic BM25 baseline in parentheses (deterministic scorer, 36-item v0.2):
 | Slice | recall@5 (baseline) | precision@5 (baseline) | MRR@5 (baseline) |
 |---|---|---|---|
 | factual | ≥ 0.55 (0.667) | ≥ 0.10 (0.133) | ≥ 0.45 (0.578) |
-| table | ≥ 0.70 (0.846) | ≥ 0.13 (0.169) | ≥ 0.55 (0.679) |
+| table | ≥ 0.70 (0.923) | ≥ 0.13 (0.185) | ≥ 0.55 (0.718) |
 | synthesis | ≥ 0.80 (0.938) | ≥ 0.15 (0.200) | ≥ 0.60 (0.713) |
 | not_in_doc | n/a (no gold spans) | n/a | n/a |
 
 Precision floors are low because k=5 with single-gold-page items caps precision
 structurally; recall and MRR are the meaningful retrieval signals here.
 
-### Generation gate (hermetic — recorded outputs, ENFORCED in CI)
+### Generation gate (hermetic — fixture-integrity + numeric-fidelity, ENFORCED in CI)
 
-Unlike a live-LLM generation eval, this gate is **hermetic and enforced on every
-PR** (M6.3, option a). It scores a committed **recorded reference-output fixture**
-(`eval/fixtures/recorded_generation_v0.2.json`) with the deterministic scorer and
-floor-checks each per-slice generation metric. A generation regression that drops
-citations, fabricates/corrupts a number (caught by the numeric-fidelity guard,
-below), or weakens the scorer pulls a metric below its floor and **fails the
-build**.
+This gate is **hermetic and enforced on every PR** (M6.3, option a). It is a
+**fixture-integrity + numeric-fidelity gate**, not a live generation-quality
+measure. It scores a committed **recorded reference-output fixture**
+(`eval/fixtures/recorded_generation_v0.2.json`) with the deterministic scorer. It
+has two signals:
 
-Real recorded-reference numbers in parentheses:
+**1. Per-item numeric fidelity — the teeth.** For every answerable golden item
+whose gold `expected_answer` asserts a financial figure, the recorded answer must
+reproduce **every one of those figures exactly** (matching across the `%`
+boundary, e.g. `40` ~ `40 %`). This is charged **per item**, so a **single
+corrupted number in a single item fails the build** — independent of any slice
+average, which would otherwise dilute one wrong figure across the slice. See
+`gate.check_numeric_fidelity_per_item` and
+`test_generation_gate_bites_on_single_corrupted_number`.
+
+**2. Per-slice generation floors — the secondary signal.** The recorded fixture,
+scored deterministically and aggregated per slice, must clear each floor below.
+
+Real recorded-reference numbers in parentheses (deterministic scorer, v0.2):
 
 | Slice | faithfulness | answer_relevance | citation_correctness |
 |---|---|---|---|
 | factual | ≥ 0.45 (0.579) | ≥ 0.85 (1.00) | ≥ 0.90 (1.00) |
-| table | ≥ 0.50 (0.657) | ≥ 0.85 (1.00) | ≥ 0.90 (1.00) |
-| synthesis | ≥ 0.20 (0.298) | ≥ 0.85 (1.00) | ≥ 0.85 (1.00) |
+| table | ≥ 0.50 (0.614) | ≥ 0.85 (1.00) | ≥ 0.90 (1.00) |
+| synthesis | ≥ 0.20 (0.249) | ≥ 0.85 (1.00) | ≥ 0.85 (1.00) |
 | not_in_doc | ≥ 0.90 (1.00) | ≥ 0.90 (1.00) | ≥ 0.90 (1.00) |
 
-Faithfulness floors are lower than citation/relevance because the reference
-synthesis answers legitimately reason beyond a single excerpt (so their
-token-overlap faithfulness against one excerpt is modest); `citation_correctness`
-and `answer_relevance` are the sharp signals. For `not_in_doc`, all three metrics
+**Honest read of these numbers.** On the committed reference fixture the recorded
+`predicted_answer` **IS** the gold `expected_answer` and the recorded
+`cited_spans` **ARE** the gold spans. Therefore `answer_relevance` and
+`citation_correctness` are `1.00` **by construction** — they are **fixture-
+integrity checks** that only move if the committed fixture is hand-edited (e.g. a
+test/regression that drops citations flips `citation_correctness` below its
+floor). They are **NOT** live generation-quality measures. The `faithfulness`
+value is the one non-tautological aggregate here (token-overlap of the gold answer
+against its own excerpts, numeric-hardened); its floor is set below the reference
+because synthesis answers legitimately reason beyond a single excerpt, and it
+still catches a broadly weakened scorer. For `not_in_doc`, all three metrics
 collapse to `1.0` iff the item was correctly **abstained**, so the ≥ 0.90 floor
 means "at least 90% of not-in-doc items were correctly abstained." The floors are
-mirrored in `gate.GENERATION_FLOORS`.
+mirrored in `gate.GENERATION_FLOORS`; the numeric-fidelity floor is `1.0` per
+checked item.
 
-**Faithfulness numeric hardening.** The deterministic faithfulness metric is *not*
-pure bag-of-tokens overlap: for any answer that asserts numbers, faithfulness is
-capped by **numeric fidelity** — the fraction of the answer's numeric literals
-present in the evidence (matching across the `%` boundary, e.g. `40` ~ `40 %`). A
-wrong-relationship figure that shares every other word with the evidence therefore
-scores LOW, not high. See `_numeric_fidelity` in
-`backend/app/reasoning/eval_metrics.py` and
+**Live generation quality is NOT measured by this gate.** Because the recorded
+answers are the gold answers, this hermetic gate can only prove fixture integrity
+and numeric fidelity — it cannot tell you how good the *live* agent's answers are.
+That requires the live-LLM run below, which is **not built/enforced in CI**.
+
+**Faithfulness numeric hardening (scorer level).** Independently of the per-item
+gate check above, the deterministic faithfulness metric is *not* pure
+bag-of-tokens overlap: for any answer that asserts numbers, faithfulness is capped
+by **numeric fidelity** — the fraction of the answer's numeric literals present in
+the evidence (matching across the `%` boundary). A wrong-relationship figure that
+shares every other word with the evidence therefore scores LOW, not high. See
+`_numeric_fidelity` in `backend/app/reasoning/eval_metrics.py` and
 `test_wrong_number_is_caught_by_numeric_fidelity`.
 
 ### Live-LLM generation eval (NOT built — manual/nightly, requires a key)
@@ -154,17 +177,22 @@ deterministic scorer, comparing each per-slice + overall metric against:
 `not_in_doc` has no gold spans, so its retrieval metrics are null and not gated.
 
 **B. Generation gate** — scores the recorded reference-output fixture
-(`eval/fixtures/recorded_generation_v0.2.json`) with the deterministic scorer and
-floor-checks each per-slice generation metric against `gate.GENERATION_FLOORS`
-(the "Generation gate" table above). Hermetic — no live LLM.
+(`eval/fixtures/recorded_generation_v0.2.json`) with the deterministic scorer.
+It (i) runs a **per-item numeric-fidelity** check — a single corrupted financial
+figure in a single item fails the gate — and (ii) floor-checks each per-slice
+generation metric against `gate.GENERATION_FLOORS` (the "Generation gate" table
+above). Hermetic — no live LLM. As noted above, per-slice `answer_relevance` /
+`citation_correctness` on this fixture are integrity checks (1.0 by construction),
+not live generation-quality measures.
 
 The gate logic lives in `eval/gate.py` and is shared verbatim by both the CLI
 (`--gate`) and the pytest test (`pytest -k regression`,
 `backend/tests/test_eval_regression.py`), so they can never diverge. The pytest
 suite additionally includes **seeded-regression proofs** that assert the gates
 actually bite: a wrong-content (nonempty-but-wrong-page) retriever and an
-empty-output retriever both FAIL the retrieval gate; a dropped-citation and a
-corrupted-number fixture both FAIL the generation gate.
+empty-output retriever both FAIL the retrieval gate; a dropped-citation fixture,
+a SINGLE-number corruption in a single item (per-item numeric-fidelity teeth), and
+an all-digits corruption all FAIL the generation gate.
 
 The CI workflow (repo-root `.github/workflows/ci.yml`, `lint-and-test` job)
 invokes the gate as an `Eval regression gate` step after the test step; a breach
