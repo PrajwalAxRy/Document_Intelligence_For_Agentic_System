@@ -1187,3 +1187,116 @@ def test_grounding_faithful_single_metric_single_period_survives_batch_t(
     assert ga.abstained is False
     assert len(ga.claims) == 1
     assert ga.claims[0].verdict == SupportVerdict.supported
+
+
+# ── Batch U: cross-kind metric swap must fail closed (ambiguity counted across kinds) ─
+#
+# The prior kind-scoped ambiguity count (only same-kind span figures were counted) left a
+# hole: a mixed-kind span ("Revenue was 120 crore and EBITDA margin was 25%") holds two
+# figures, each the sole member of its unit-kind, so each looked unique and fell to the
+# lenient whole-span fallback — admitting a CROSS-KIND swap ("EBITDA margin was 120 crore"
+# / "Revenue was 25%") because both anchors and both values appear somewhere in the span.
+# Ambiguity is now counted across ALL kinds, keeping such a span multi-candidate so the
+# strict clause gate binds each figure to its own clause and the swap fails closed. The
+# batch-T multi-token label rescue (single genuine metric figure → whole-span) is preserved.
+
+
+def test_grounding_cross_kind_swap_crore_onto_percent_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CRITICAL (batch U): a lenient judge YES; the claim's figure (120 crore) DOES appear
+    in the span, but bound to REVENUE, not the EBITDA margin. Mixed-kind span "Revenue was
+    120 crore and EBITDA margin was 25%"; the claim swaps 120 crore onto the margin label.
+    Cross-kind ambiguity now keeps the span multi-candidate, so the strict clause gate
+    DROPS it (120 lives in the revenue clause; {ebitda,margin} absent there)."""
+    _mock_complete(monkeypatch, "YES\n0.9")
+    results = [_result("chunk-1", "Revenue was 120 crore and EBITDA margin was 25%.")]
+    ga = grounding.ground_answer("EBITDA margin was 120 crore. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+def test_grounding_cross_kind_swap_percent_onto_crore_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CRITICAL (batch U): the mirror cross-kind swap. Same mixed-kind span; the claim
+    "Revenue was 25%" binds the margin's 25% onto revenue. Multi-candidate span → strict
+    clause gate; 25% lives in the EBITDA-margin clause (no "revenue" anchor) → DROPS."""
+    _mock_complete(monkeypatch, "YES\n0.9")
+    results = [_result("chunk-1", "Revenue was 120 crore and EBITDA margin was 25%.")]
+    ga = grounding.ground_answer("Revenue was 25%. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+def test_grounding_cross_kind_correct_attribution_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (batch U): the CORRECT cross-kind attributions against the same mixed-kind
+    span SURVIVE — the strict clause gate binds each figure to its own clause, so a
+    faithful claim is kept. Both "EBITDA margin was 25%" and "Revenue was 120 crore" pass."""
+    _mock_complete(monkeypatch, "YES\n0.9")
+    results = [_result("chunk-1", "Revenue was 120 crore and EBITDA margin was 25%.")]
+
+    margin = grounding.ground_answer("EBITDA margin was 25%. [chunk-1]", results)
+    assert margin.abstained is False
+    assert len(margin.claims) == 1
+    assert margin.claims[0].verdict == SupportVerdict.supported
+
+    revenue = grounding.ground_answer("Revenue was 120 crore. [chunk-1]", results)
+    assert revenue.abstained is False
+    assert len(revenue.claims) == 1
+    assert revenue.claims[0].verdict == SupportVerdict.supported
+
+
+def test_grounding_cross_kind_multi_token_label_rescue_preserved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch U guard: the batch-T multi-token-label rescue must still hold after the cross-
+    kind fix. Each span holds a SINGLE genuine metric figure (its comma / label-internal
+    "and" is not figure-coordination), so the whole-span fallback keeps the faithful claim."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    cases = [
+        (
+            "Property, plant and equipment was 450 crore",
+            "Property, plant and equipment was 450 crore as at March 31, 2023.",
+        ),
+        (
+            "Trade and other receivables were 120 crore",
+            "Trade and other receivables were 120 crore.",
+        ),
+        (
+            "Research and development expense was 30 crore",
+            "Research and development expense was 30 crore.",
+        ),
+    ]
+    for claim, span in cases:
+        results = [_result("chunk-1", span)]
+        ga = grounding.ground_answer(f"{claim}. [chunk-1]", results)
+        assert ga.abstained is False, claim
+        assert len(ga.claims) == 1, claim
+        assert ga.claims[0].verdict == SupportVerdict.supported, claim
+
+
+def test_grounding_coordinated_subject_claim_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch U explicit behaviour: the coordinated-subject faithful case FAILS CLOSED.
+
+    The span "Revenue was 120 crore and grew 20%" holds two figures → strict clause gate.
+    The 20% figure lives in the "grew 20%" clause, which carries no "revenue" anchor, so the
+    coordinated claim "Revenue grew 20%" cannot bind its label to the figure's clause and is
+    dropped. This is the deliberate fail-closed choice: preserving it could not be done
+    without reopening the cross-kind swap, and omission is acceptable per the contract
+    (fabrication is strictly worse than omission)."""
+    _mock_complete(monkeypatch, "YES\n0.9")
+    results = [_result("chunk-1", "Revenue was 120 crore and grew 20%.")]
+    ga = grounding.ground_answer("Revenue grew 20%. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported

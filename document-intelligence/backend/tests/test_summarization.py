@@ -738,6 +738,59 @@ def test_summarization_multi_token_label_shared_helper_directly() -> None:
     assert f("Revenue was 120 crore in FY23", "Revenue was 120 crore in FY22") is False
 
 
+def test_summarization_cross_kind_swap_shared_helper_directly() -> None:
+    """Direct (batch U): a CROSS-KIND metric swap must fail closed on the SHARED helper.
+
+    A mixed-kind span ("Revenue was 120 crore and EBITDA margin was 25%") holds two
+    figures, each the sole member of its unit-kind (one bare, one %). The prior kind-
+    partitioned ambiguity count called each unique and fell to the lenient whole-span
+    fallback, admitting the swap. Ambiguity is now counted across ALL kinds, so the span
+    stays multi-candidate and the strict clause gate binds each figure to its own clause.
+
+    Asserted on the ONE shared
+    :func:`app.reasoning.numeric_text.numbers_co_occur_in_a_clause` so grounding and the
+    summarizer cannot diverge."""
+    from app.reasoning.numeric_text import numbers_co_occur_in_a_clause as f
+
+    mixed = "Revenue was 120 crore and EBITDA margin was 25%"
+    # DROPS — cross-kind swaps: 120 belongs to Revenue, 25% to EBITDA margin.
+    assert f("EBITDA margin was 120 crore", mixed) is False
+    assert f("Revenue was 25%", mixed) is False
+    # SURVIVES — the CORRECT cross-kind attributions.
+    assert f("EBITDA margin was 25%", mixed) is True
+    assert f("Revenue was 120 crore", mixed) is True
+
+    # Batch-T multi-token label rescue preserved (single genuine metric figure → whole-span).
+    assert (
+        f(
+            "Property, plant and equipment was 450 crore",
+            "Property, plant and equipment was 450 crore as at March 31, 2023",
+        )
+        is True
+    )
+    assert (
+        f(
+            "Trade and other receivables were 120 crore",
+            "Trade and other receivables were 120 crore",
+        )
+        is True
+    )
+    assert (
+        f(
+            "Research and development expense was 30 crore",
+            "Research and development expense was 30 crore",
+        )
+        is True
+    )
+
+    # Coordinated-subject case: chosen behaviour is FAIL-CLOSED (drop). The span
+    # "Revenue was 120 crore and grew 20%" holds two figures → strict clause gate; the
+    # figure 20% lives in the "grew 20%" clause which carries no "revenue" anchor, so the
+    # coordinated claim "Revenue grew 20%" cannot bind its label to the figure's clause and
+    # is dropped. Omission is acceptable per the contract (fabrication is strictly worse).
+    assert f("Revenue grew 20%", "Revenue was 120 crore and grew 20%") is False
+
+
 def test_summarization_multi_token_label_survives_end_to_end(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -385,7 +385,7 @@ _CALENDAR_YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
 
 # Calendar-DATE tokens ("March 31, 2023", "31 March 2023", "31st March", "March 2023").
 # These are removed ONLY when assessing whether the claim's figure is AMBIGUOUS in the
-# span (see :func:`_candidate_figure_count`): a date's day/year digits are NOT alternative
+# span (see :func:`_candidate_metric_figure_count`): a date's day/year digits are NOT alternative
 # metric values that a label could bind to, so they must not make a genuinely
 # single-metric span look multi-candidate and false-drop a faithful claim like
 # "Property, plant and equipment was 450 crore … as at March 31, 2023". This is a
@@ -409,7 +409,7 @@ def _strip_calendar_dates(text: str) -> str:
     Applied on top of :func:`strip_fiscal_years` so a date such as ``"March 31, 2023"``
     contributes neither a spurious day figure (``31``) nor a year figure (``2023``) when
     we COUNT how many candidate metric figures of the claim's kind a span holds. It is
-    used only by :func:`_candidate_figure_count`; the accounted numeric-literal set and
+    used only by :func:`_candidate_metric_figure_count`; the accounted numeric-literal set and
     the period axis are unaffected.
     """
     return _CALENDAR_DATE_RE.sub(" ", strip_fiscal_years(text))
@@ -746,22 +746,32 @@ def _positional_binding_ok(
     return True
 
 
-def _candidate_figure_count(figure: TypedFigure, evidence_text: str) -> int:
-    """How many genuine metric figures of ``figure``'s kind the span could confuse it with.
+def _candidate_metric_figure_count(evidence_text: str) -> int:
+    """How many genuine metric figures the span holds — across ALL unit-kinds.
 
     The strict clause/positional gate is only needed to DISAMBIGUATE — i.e. when the span
-    holds MORE THAN ONE metric figure that shares the claim figure's unit-KIND, since only
-    then could a label bind to the wrong number (metric swap, wrong-year, positional list).
+    holds MORE THAN ONE metric figure a label could bind to, since only then could a label
+    bind to the wrong number (metric swap, wrong-year, positional list). Ambiguity is NOT
+    partitioned by unit-kind: a mixed-kind span such as ``"Revenue was 120 crore and EBITDA
+    margin was 25%"`` holds two figures (one bare, one ``%``), each the sole member of its
+    kind; if ambiguity were counted per-kind each would look unique and fall to the lenient
+    whole-span fallback, admitting a CROSS-KIND swap ("EBITDA margin was 120 crore" /
+    "Revenue was 25%") because both anchors and both values appear *somewhere* in the span.
+    Counting across kinds keeps such a span multi-candidate so the strict clause gate binds
+    each figure to its own clause and the swap fails closed.
+
     Date components (a day such as ``31`` or a year such as ``2023`` inside
     ``"March 31, 2023"``) are NOT alternative metric values, so they are stripped
     (:func:`_strip_calendar_dates`) before counting; otherwise an ordinary single-metric
-    line item with a trailing date would look multi-candidate and false-drop.
+    line item with a trailing date would look multi-candidate and false-drop a faithful
+    multi-token label ("Property, plant and equipment was 450 crore as at March 31, 2023").
 
-    Returns the number of DISTINCT (value, kind) span figures whose kind equals the claim
-    figure's kind. A count of ``<= 1`` means the claim figure is unambiguous in the span.
+    Returns the number of DISTINCT ``(value, kind)`` metric figures in the span. A count of
+    ``<= 1`` means the span holds a single genuine metric figure — unambiguous — and the
+    whole-span fallback (batch T) applies.
     """
     span_figs = typed_numeric_literals(_strip_calendar_dates(evidence_text), strip_fy=False)
-    return sum(1 for f in span_figs if f.kind == figure.kind)
+    return len(span_figs)
 
 
 def numbers_co_occur_in_a_clause(claim_text: str, evidence_text: str) -> bool:
@@ -806,16 +816,21 @@ def numbers_co_occur_in_a_clause(claim_text: str, evidence_text: str) -> bool:
     claim_anchors = anchor_tokens(claim_text)
     claim_periods = fiscal_periods(claim_text)
 
-    # A claim figure needs DISAMBIGUATION only when the span holds more than one metric
-    # figure of that figure's kind — the sole case where a label could bind to the wrong
-    # number (metric swap / wrong-year / positional list). If EVERY claim figure is
-    # unambiguous in the span, there is nothing to confuse, so a clause-boundary artefact
-    # (a metric label split by a comma such as "Property, plant and equipment", or a
+    # DISAMBIGUATION is needed only when the span holds more than one metric figure — the
+    # sole case where a label could bind to the wrong number (metric swap / wrong-year /
+    # positional list / CROSS-KIND swap). Ambiguity is counted across ALL unit-kinds, NOT
+    # partitioned by the claim figure's kind: a mixed-kind span ("Revenue was 120 crore and
+    # EBITDA margin was 25%") holds two figures, each the sole member of its kind; a per-kind
+    # count would call each unique and drop to the lenient whole-span fallback, admitting a
+    # cross-kind swap ("EBITDA margin was 120 crore" / "Revenue was 25%"). Counting across
+    # kinds keeps such a span multi-candidate so the strict clause gate binds each figure to
+    # its own clause and the swap fails closed. When the span holds a single genuine metric
+    # figure, a clause-boundary artefact (a comma label "Property, plant and equipment", a
     # label-internal "and") must never false-drop a faithful claim: fall straight to the
-    # whole-span anchor+figure(+period) membership check (batch T). Date components in the
-    # span ("March 31, 2023") are not alternative metric values and do not create ambiguity
-    # (see :func:`_candidate_figure_count`).
-    ambiguous = any(_candidate_figure_count(f, evidence_text) > 1 for f in claim_figs)
+    # whole-span anchor+figure(+period) membership check (batch T). Date components
+    # ("March 31, 2023") are not alternative metric values and do not create ambiguity
+    # (see :func:`_candidate_metric_figure_count`).
+    ambiguous = _candidate_metric_figure_count(evidence_text) > 1
     if not ambiguous:
         return all(
             _whole_span_supports(figure, claim_anchors, claim_periods, evidence_text)
@@ -861,8 +876,8 @@ def _whole_span_supports(
 ) -> bool:
     """Whole-span anchor+figure(+period) membership — the unambiguous-figure fallback.
 
-    Used only when the claim's figure is unambiguous in the span (no other same-kind
-    metric figure to confuse it with — see :func:`_candidate_figure_count`): the claim's
+    Used only when the span holds a single genuine metric figure (no other metric figure of
+    ANY kind to confuse it with — see :func:`_candidate_metric_figure_count`): the claim's
     figure must appear in the span on value AND unit-kind, all the claim's label anchors
     must be present somewhere in the span, and if the claim names a fiscal period the span
     must name that same period (a span naming no period does not conflict). This rescues an
