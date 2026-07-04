@@ -1042,3 +1042,148 @@ def test_grounding_calc_matching_scale_backs_scaled_claim_survives(
     assert len(ga.claims) == 1
     calc_cites = [c for c in ga.claims[0].citations if c.source_class == SourceClass.calculation]
     assert calc_cites and calc_cites[0].chunk_id == "calc-0"
+
+
+# ── Batch T: multi-token labels (comma / label-internal "and") must not false-drop ─
+#
+# The clause splitter shreds a metric LABEL that contains a comma ("Property, plant and
+# equipment") or a label-internal "and" ("Trade and other receivables"), so no single
+# clause held all the label anchors alongside the figure and a VERBATIM-faithful claim was
+# wrongly dropped. The fix: the strict clause/positional gate is needed only to
+# DISAMBIGUATE a span holding MORE THAN ONE metric figure of the claim figure's kind; when
+# the claim's figure is unambiguous in the span, accept on whole-span anchor+figure(+period)
+# membership. Date components ("as at March 31, 2023") are not alternative metric values and
+# do not create ambiguity. The disambiguation teeth (metric-swap / wrong-year / positional)
+# are preserved because those spans genuinely hold two same-kind figures.
+
+
+def test_grounding_comma_label_with_trailing_date_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CRITICAL (batch T): the comma-label regression. A verbatim-faithful claim
+    "Property, plant and equipment was 450 crore" against a span that adds a trailing date
+    ("… as at March 31, 2023") must SURVIVE. The comma shreds the label across clauses and
+    the date adds a day (31) and year (2023) to the span, but 450 is the only genuine metric
+    figure of its kind, so the claim is unambiguous and accepted on whole-span membership."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [
+        _result("chunk-1", "Property, plant and equipment was 450 crore as at March 31, 2023.")
+    ]
+    ga = grounding.ground_answer("Property, plant and equipment was 450 crore. [chunk-1]", results)
+
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+    assert ga.claims[0].verdict == SupportVerdict.supported
+
+
+def test_grounding_and_only_labels_survive(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Batch T: ordinary balance-sheet / P&L line items whose LABEL contains an "and"
+    ("Trade and other receivables", "Research and development expense", "Furniture and
+    fixtures") are single-metric, so each faithful claim SURVIVES — the label-internal "and"
+    must not be treated as a figure-coordination boundary."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    cases = [
+        (
+            "Trade and other receivables were 120 crore",
+            "Trade and other receivables were 120 crore.",
+        ),
+        (
+            "Research and development expense was 30 crore",
+            "Research and development expense was 30 crore.",
+        ),
+        ("Furniture and fixtures were 12 crore", "Furniture and fixtures were 12 crore."),
+    ]
+    for claim, span in cases:
+        results = [_result("chunk-1", span)]
+        ga = grounding.ground_answer(f"{claim}. [chunk-1]", results)
+        assert ga.abstained is False, claim
+        assert len(ga.claims) == 1, claim
+        assert ga.claims[0].verdict == SupportVerdict.supported, claim
+
+
+def test_grounding_batch_t_teeth_still_drop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Batch T guard: the whole-span fallback must NOT reopen the disambiguation teeth.
+    Each span below holds TWO same-kind metric figures, so it stays multi-candidate and the
+    strict clause / positional gate DROPS the mis-attributed claim:
+      * metric-swap ("Profit was 120 crore" vs "Revenue was 120 crore and profit was 20 crore");
+      * wrong-year ("Revenue was 120 crore in FY23" vs "…120 crore in FY22 and 150 crore in FY23");
+      * positional list ("Profit before tax was 120 crore" vs a "…respectively" list)."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    teeth = [
+        (
+            "Profit was 120 crore. [chunk-1]",
+            "Revenue was 120 crore and profit was 20 crore.",
+        ),
+        (
+            "Revenue was 120 crore in FY23. [chunk-1]",
+            "Revenue was 120 crore in FY22 and 150 crore in FY23.",
+        ),
+        (
+            "Profit before tax was 120 crore. [chunk-1]",
+            "Revenue and profit before tax were 120 crore and 20 crore respectively.",
+        ),
+    ]
+    for answer, span in teeth:
+        results = [_result("chunk-1", span)]
+        ga = grounding.ground_answer(answer, results)
+        assert ga.abstained is True, answer
+        assert not ga.claims, answer
+        assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported, answer
+
+
+def test_grounding_single_figure_wrong_year_still_drops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch T guard: the whole-span fallback still enforces PERIOD membership. A
+    single-figure span "Revenue was 120 crore in FY22" does NOT support "Revenue was 120
+    crore in FY23" — the claim's asserted period FY23 is absent from the span, so it DROPS
+    even though the figure is unambiguous."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "Revenue was 120 crore in FY22.")]
+    ga = grounding.ground_answer("Revenue was 120 crore in FY23. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+def test_grounding_count_to_percent_reframe_still_drops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch T guard: the fallback keeps unit-KIND fidelity. A "120%" claim is not backed
+    by a span stating "120 crore" (a count→percentage reframe) — the typed gate rejects the
+    kind mismatch before the clause gate runs, so it DROPS."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "Operating margin was reported as 120 crore.")]
+    ga = grounding.ground_answer("Operating margin was 120%. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+
+
+def test_grounding_crore_vs_lakh_scale_mismatch_still_drops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch T guard: the fallback keeps SCALE fidelity. A single-figure span "…was 120
+    lakh" does NOT support a "…was 120 crore" claim (a 100x error) — the scale gate rejects
+    the crore-vs-lakh mismatch, so it DROPS."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "Property, plant and equipment was 120 lakh.")]
+    ga = grounding.ground_answer("Property, plant and equipment was 120 crore. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+
+
+def test_grounding_faithful_single_metric_single_period_survives_batch_t(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch T companion: a plain faithful single-metric single-period claim SURVIVES, and
+    the abbreviated scale "120 Cr" reconciles with the spelled "120 crore" (scale gate)."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "Revenue was 120 crore in FY23.")]
+    ga = grounding.ground_answer("Revenue was 120 Cr in FY23. [chunk-1]", results)
+
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+    assert ga.claims[0].verdict == SupportVerdict.supported

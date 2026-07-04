@@ -685,6 +685,101 @@ def test_summarization_positional_list_shared_helper_directly() -> None:
     )
 
 
+# ── Batch T: multi-token labels (comma / label-internal "and") via the shared helper ─
+
+
+def test_summarization_multi_token_label_shared_helper_directly() -> None:
+    """Direct (batch T): the SHARED clause helper must not false-drop a faithful claim
+    whose metric LABEL contains a comma or a label-internal "and", while keeping the
+    disambiguation teeth. Asserted on the ONE shared
+    :func:`app.reasoning.numeric_text.numbers_co_occur_in_a_clause` so grounding and the
+    summarizer cannot diverge."""
+    from app.reasoning.numeric_text import numbers_co_occur_in_a_clause as f
+
+    # SURVIVES — the comma-label regression, incl. a trailing date on the span.
+    assert (
+        f(
+            "Property, plant and equipment was 450 crore",
+            "Property, plant and equipment was 450 crore as at March 31, 2023",
+        )
+        is True
+    )
+    # SURVIVES — label-internal "and" line items (single metric).
+    assert (
+        f(
+            "Trade and other receivables were 120 crore",
+            "Trade and other receivables were 120 crore",
+        )
+        is True
+    )
+    assert (
+        f(
+            "Research and development expense was 30 crore",
+            "Research and development expense was 30 crore",
+        )
+        is True
+    )
+    assert f("Furniture and fixtures were 12 crore", "Furniture and fixtures were 12 crore") is True
+
+    # STILL DROPS — teeth preserved (spans hold two same-kind figures → strict gate).
+    assert f("Profit was 120 crore", "Revenue was 120 crore and profit was 20 crore") is False
+    assert (
+        f("Revenue was 120 crore in FY23", "Revenue was 120 crore in FY22 and 150 crore in FY23")
+        is False
+    )
+    assert (
+        f(
+            "Profit before tax was 120 crore",
+            "Revenue and profit before tax were 120 crore and 20 crore respectively",
+        )
+        is False
+    )
+    # STILL DROPS — period membership on a single-figure span (wrong year).
+    assert f("Revenue was 120 crore in FY23", "Revenue was 120 crore in FY22") is False
+
+
+def test_summarization_multi_token_label_survives_end_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch T end-to-end: a composed summary claim reusing a source's comma-label line
+    item ("Property, plant and equipment was 450 crore …") is pool-SUPPORTED and survives
+    the summarizer's numeric gate rather than being false-dropped."""
+    source_text = "Property, plant and equipment was 450 crore as at March 31, 2023."
+    store = HierarchicalSummaryStore(doc_version="v1")
+    store.summaries["node-fin"] = Summary(
+        summary_id="chap-fin",
+        doc_version="v1",
+        level=SummaryLevel.chapter,
+        node_id="node-fin",
+        title="Financial Information",
+        text="Assets.",
+        cited_claims=[CitedClaim(text=source_text, page=42, section="Financials")],
+        source_node_ids=["node-fin"],
+    )
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Financials.",
+                "cited_claims": [
+                    {
+                        "text": "Property, plant and equipment was 450 crore.",
+                        "page": 42,
+                        "section": "Financials",
+                    }
+                ],
+            }
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+    exec_summary = summarizer.build_executive_summary(store)
+    kept = {c.text for c in exec_summary.cited_claims}
+    dropped = {c.text for c in exec_summary.dropped_claims}
+    assert "Property, plant and equipment was 450 crore." in kept
+    assert "Property, plant and equipment was 450 crore." not in dropped
+
+
 def test_summarization_fiscal_year_digits_not_a_free_figure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

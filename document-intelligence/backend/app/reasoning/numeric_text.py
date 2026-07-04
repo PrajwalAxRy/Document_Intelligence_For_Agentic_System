@@ -383,6 +383,38 @@ _FISCAL_YEAR_TOKEN_RE = re.compile(r"F\.?Y\.?\s*(\d{2,4})(?:\s*[-/]\s*(\d{2,4}))
 # stays stripped by :func:`strip_fiscal_years`).
 _CALENDAR_YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
 
+# Calendar-DATE tokens ("March 31, 2023", "31 March 2023", "31st March", "March 2023").
+# These are removed ONLY when assessing whether the claim's figure is AMBIGUOUS in the
+# span (see :func:`_candidate_figure_count`): a date's day/year digits are NOT alternative
+# metric values that a label could bind to, so they must not make a genuinely
+# single-metric span look multi-candidate and false-drop a faithful claim like
+# "Property, plant and equipment was 450 crore … as at March 31, 2023". This is a
+# disambiguation-only strip; it never affects the accounted numeric-literal set (that is
+# governed by :func:`strip_fiscal_years`) nor the period axis (:func:`fiscal_periods`).
+_MONTH_NAMES = (
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+    r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+)
+_CALENDAR_DATE_RE = re.compile(
+    rf"\b(?:{_MONTH_NAMES})\s+\d{{1,2}}(?:st|nd|rd|th)?(?:\s*,?\s*(?:19|20)\d{{2}})?"
+    rf"|\b\d{{1,2}}(?:st|nd|rd|th)?\s+(?:{_MONTH_NAMES})(?:\s*,?\s*(?:19|20)\d{{2}})?"
+    rf"|\b(?:{_MONTH_NAMES})\s+(?:19|20)\d{{2}}",
+    re.IGNORECASE,
+)
+
+
+def _strip_calendar_dates(text: str) -> str:
+    """Remove full calendar-date tokens (month-name dates) for ambiguity assessment.
+
+    Applied on top of :func:`strip_fiscal_years` so a date such as ``"March 31, 2023"``
+    contributes neither a spurious day figure (``31``) nor a year figure (``2023``) when
+    we COUNT how many candidate metric figures of the claim's kind a span holds. It is
+    used only by :func:`_candidate_figure_count`; the accounted numeric-literal set and
+    the period axis are unaffected.
+    """
+    return _CALENDAR_DATE_RE.sub(" ", strip_fiscal_years(text))
+
+
 # Common financial/currency abbreviations whose trailing ``.`` is NOT a clause
 # boundary. Splitting on the period in "Rs. 120 Cr" would sever the metric label
 # ("Revenue … Rs") from its figure ("120 Cr") and wrongly drop a FAITHFUL claim whose
@@ -417,15 +449,31 @@ _ABBREV_DOT_RE = re.compile(
 )
 _ABBREV_SENTINEL = "\x00"  # stands in for a protected abbreviation dot during split
 
-# Clause boundaries inside a piece of evidence: sentence terminators and the common
-# list/coordination separators. CRITICAL: a ``.``/``,`` flanked by digits is a
-# decimal point / thousands separator (``1,200``, ``12.5``, Indian ``1,20,000``), NOT
-# a clause boundary — splitting there would shred a grouped/decimal figure so no
-# clause holds the whole number and a FAITHFUL numeric claim would be wrongly dropped.
-# We therefore treat ``.``/``,`` as a boundary only when NOT flanked by digits on both
-# sides; ``;`` and the coordinator ``and`` are always boundaries. Abbreviation dots
-# (``Rs.``) are neutralised beforehand so they are not boundaries either.
-_CLAUSE_SPLIT_RE = re.compile(r"(?<!\d)[.,](?!\d)|[;]|\band\b", re.IGNORECASE)
+# STRONG clause boundaries inside a piece of evidence: sentence terminators and the
+# common list separators. CRITICAL: a ``.``/``,`` flanked by digits is a decimal point
+# / thousands separator (``1,200``, ``12.5``, Indian ``1,20,000``), NOT a clause
+# boundary — splitting there would shred a grouped/decimal figure so no clause holds
+# the whole number and a FAITHFUL numeric claim would be wrongly dropped. We therefore
+# treat ``.``/``,`` as a boundary only when NOT flanked by digits on both sides; ``;``
+# is always a boundary. Abbreviation dots (``Rs.``) are neutralised beforehand so they
+# are not boundaries either. The coordinator ``and`` is handled SEPARATELY (see below):
+# it is a boundary only for genuine figure-coordination, never inside a metric label.
+_STRONG_SPLIT_RE = re.compile(r"(?<!\d)[.,](?!\d)|[;]", re.IGNORECASE)
+
+# The coordinator ``and`` as a token, used to locate candidate split points WITHIN a
+# strong-boundary fragment. Whether each ``and`` is actually a clause boundary is
+# decided by :func:`_split_on_coordinating_and` — only when BOTH flanks independently
+# carry a numeric figure (a real coordinated figure list, "Revenue was 120 crore and
+# profit was 20 crore"). An ``and`` inside a metric LABEL ("Property, plant and
+# equipment was 450 crore" — the left flank "Property, plant" carries no figure) is NOT
+# a boundary, so the label is not shredded and a faithful single-figure claim survives.
+_AND_TOKEN_RE = re.compile(r"\band\b", re.IGNORECASE)
+
+# Aggressive splitter (strong boundaries + EVERY ``and``) used ONLY by the positional-
+# list detector, which must separate a coordinated LABEL block ("Revenue and profit …")
+# from its figure block to align labels to figures positionally. The main clause gate
+# deliberately does NOT use this (it would re-shred labels); see :func:`_coordinate_clauses`.
+_COORDINATE_SPLIT_RE = re.compile(r"(?<!\d)[.,](?!\d)|[;]|\band\b", re.IGNORECASE)
 
 # Anchor tokenisation: numbers/currency/percent are stripped so the anchor keys on the
 # metric label; a leading/trailing scale word (crore/Cr/…) is excluded so a spelled
@@ -498,6 +546,47 @@ def anchor_tokens(text: str) -> set[str]:
     return anchors
 
 
+def _fragment_has_figure(fragment: str) -> bool:
+    """Whether a text fragment independently asserts at least one numeric figure.
+
+    Used to decide whether a coordinating ``and`` is a genuine figure-list boundary
+    (both flanks carry a figure) or lies inside a metric label (a flank with no figure).
+    Fiscal-year tokens are stripped first so a bare ``FY23`` year is not counted as a
+    figure — otherwise "… in FY22 and equipment …" could be misread as coordinated.
+    """
+    return bool(_TYPED_NUMBER_RE.search(strip_fiscal_years(fragment)))
+
+
+def _split_on_coordinating_and(fragment: str) -> list[str]:
+    """Split a strong-boundary fragment on ``and`` ONLY for genuine figure-coordination.
+
+    An ``and`` is treated as a clause boundary only when the text on BOTH sides of it —
+    from the previous accepted boundary to this ``and``, and from this ``and`` to the
+    next candidate boundary or the fragment end — independently carries a numeric figure.
+    That is the shape of a real coordinated figure list ("Revenue was 120 crore and
+    profit was 20 crore"). An ``and`` inside a multi-token metric label ("Property, plant
+    and equipment was 450 crore" — the left flank "Property, plant" has no figure) is NOT
+    a boundary, so the label survives intact and a faithful single-figure claim is not
+    falsely dropped.
+    """
+    ands = list(_AND_TOKEN_RE.finditer(fragment))
+    if not ands:
+        return [fragment]
+    parts: list[str] = []
+    segment_start = 0  # start of the current (not-yet-emitted) clause
+    for i, m in enumerate(ands):
+        left = fragment[segment_start : m.start()]
+        # Right flank: up to the NEXT candidate ``and`` (or fragment end) so each ``and``
+        # is judged against the immediate conjunct that would follow it.
+        right_end = ands[i + 1].start() if i + 1 < len(ands) else len(fragment)
+        right = fragment[m.end() : right_end]
+        if _fragment_has_figure(left) and _fragment_has_figure(right):
+            parts.append(fragment[segment_start : m.start()])
+            segment_start = m.end()
+    parts.append(fragment[segment_start:])
+    return parts
+
+
 def clauses(text: str) -> list[str]:
     """Segment evidence into clauses on sentence/coordination boundaries.
 
@@ -505,13 +594,43 @@ def clauses(text: str) -> list[str]:
     ``["Revenue was 120 crore", "profit was 20 crore"]`` so an asserted number must
     co-occur with its label inside a SINGLE clause, not merely inside the whole span.
 
+    Genuine vs. label-internal ``and`` (batch T)
+    --------------------------------------------
+    The coordinator ``and`` is a clause boundary ONLY for genuine figure-coordination —
+    when both flanks independently carry a figure (``"Revenue was 120 crore and profit
+    was 20 crore"``). An ``and`` inside a multi-token metric LABEL — "Property, plant and
+    equipment", "Trade and other receivables", "Research and development" — has a
+    figure-less flank and is NOT split, so these ordinary balance-sheet / P&L line items
+    are not shredded and a verbatim-faithful single-figure claim survives. The strict
+    clause gate is still needed only to DISAMBIGUATE genuine multi-figure spans, which
+    this preserves.
+
     A trailing abbreviation dot (``Rs.``, ``Ltd.``) is NOT a clause boundary — splitting
     there would sever a metric label from an abbreviated-currency figure ("Revenue …
     Rs. 120 Cr") and wrongly drop a faithful claim; those dots are neutralised before
     the split and restored afterwards.
     """
     protected = _ABBREV_DOT_RE.sub(lambda m: m.group(1) + _ABBREV_SENTINEL, text)
-    parts = [c.replace(_ABBREV_SENTINEL, ".").strip() for c in _CLAUSE_SPLIT_RE.split(protected)]
+    parts: list[str] = []
+    for fragment in _STRONG_SPLIT_RE.split(protected):
+        parts.extend(_split_on_coordinating_and(fragment))
+    return [c.replace(_ABBREV_SENTINEL, ".").strip() for c in parts if c.strip()]
+
+
+def _coordinate_clauses(text: str) -> list[str]:
+    """Aggressively segment on strong boundaries AND every ``and`` (positional detector).
+
+    The positional-list detector must separate a coordinated LABEL block ("Revenue and
+    profit before tax") from its figure block so labels can be aligned to figures
+    positionally. That requires splitting on every ``and`` — the opposite of the main
+    :func:`clauses` gate, which keeps label-internal ``and`` intact. This aggressive
+    split is therefore private to :func:`_detect_positional_list`; the label case never
+    reaches positional binding because it has < 2 figures (see the detector).
+    """
+    protected = _ABBREV_DOT_RE.sub(lambda m: m.group(1) + _ABBREV_SENTINEL, text)
+    parts = [
+        c.replace(_ABBREV_SENTINEL, ".").strip() for c in _COORDINATE_SPLIT_RE.split(protected)
+    ]
     return [c for c in parts if c]
 
 
@@ -563,7 +682,7 @@ def _detect_positional_list(evidence_text: str) -> _PositionalList | None:
     the two lists do not have equal length the construction cannot be positionally
     aligned; the caller treats that as ambiguous and fails closed.
     """
-    segs = clauses(evidence_text)
+    segs = _coordinate_clauses(evidence_text)
     label_groups: list[frozenset[str]] = []
     figures: list[TypedFigure] = []
     saw_label_only = False
@@ -627,6 +746,24 @@ def _positional_binding_ok(
     return True
 
 
+def _candidate_figure_count(figure: TypedFigure, evidence_text: str) -> int:
+    """How many genuine metric figures of ``figure``'s kind the span could confuse it with.
+
+    The strict clause/positional gate is only needed to DISAMBIGUATE — i.e. when the span
+    holds MORE THAN ONE metric figure that shares the claim figure's unit-KIND, since only
+    then could a label bind to the wrong number (metric swap, wrong-year, positional list).
+    Date components (a day such as ``31`` or a year such as ``2023`` inside
+    ``"March 31, 2023"``) are NOT alternative metric values, so they are stripped
+    (:func:`_strip_calendar_dates`) before counting; otherwise an ordinary single-metric
+    line item with a trailing date would look multi-candidate and false-drop.
+
+    Returns the number of DISTINCT (value, kind) span figures whose kind equals the claim
+    figure's kind. A count of ``<= 1`` means the claim figure is unambiguous in the span.
+    """
+    span_figs = typed_numeric_literals(_strip_calendar_dates(evidence_text), strip_fy=False)
+    return sum(1 for f in span_figs if f.kind == figure.kind)
+
+
 def numbers_co_occur_in_a_clause(claim_text: str, evidence_text: str) -> bool:
     """Every figure the claim asserts co-occurs with its label (+period) in ONE clause.
 
@@ -669,6 +806,22 @@ def numbers_co_occur_in_a_clause(claim_text: str, evidence_text: str) -> bool:
     claim_anchors = anchor_tokens(claim_text)
     claim_periods = fiscal_periods(claim_text)
 
+    # A claim figure needs DISAMBIGUATION only when the span holds more than one metric
+    # figure of that figure's kind — the sole case where a label could bind to the wrong
+    # number (metric swap / wrong-year / positional list). If EVERY claim figure is
+    # unambiguous in the span, there is nothing to confuse, so a clause-boundary artefact
+    # (a metric label split by a comma such as "Property, plant and equipment", or a
+    # label-internal "and") must never false-drop a faithful claim: fall straight to the
+    # whole-span anchor+figure(+period) membership check (batch T). Date components in the
+    # span ("March 31, 2023") are not alternative metric values and do not create ambiguity
+    # (see :func:`_candidate_figure_count`).
+    ambiguous = any(_candidate_figure_count(f, evidence_text) > 1 for f in claim_figs)
+    if not ambiguous:
+        return all(
+            _whole_span_supports(figure, claim_anchors, claim_periods, evidence_text)
+            for figure in claim_figs
+        )
+
     # Coordinated positional list (batch S): when the evidence separates the label list
     # from the figure list ("A and B were X and Y respectively"), the plain clause gate
     # mis-binds a label to the wrong figure. The positional alignment IS the correct
@@ -678,6 +831,9 @@ def numbers_co_occur_in_a_clause(claim_text: str, evidence_text: str) -> bool:
     if plist is not None:
         return _positional_binding_ok(claim_figs, claim_anchors, plist)
 
+    # Genuine multi-candidate span: keep the strict clause gate so metric-swap /
+    # wrong-year attributions fail closed. Every claim figure must co-occur with all the
+    # claim's anchors (+ a compatible period, if named) inside a SINGLE clause.
     segs = clauses(evidence_text)
     for figure in claim_figs:
         matched = False
@@ -693,6 +849,35 @@ def numbers_co_occur_in_a_clause(claim_text: str, evidence_text: str) -> bool:
             matched = True
             break
         if not matched:
+            return False
+    return True
+
+
+def _whole_span_supports(
+    figure: TypedFigure,
+    claim_anchors: set[str],
+    claim_periods: set[str],
+    evidence_text: str,
+) -> bool:
+    """Whole-span anchor+figure(+period) membership — the unambiguous-figure fallback.
+
+    Used only when the claim's figure is unambiguous in the span (no other same-kind
+    metric figure to confuse it with — see :func:`_candidate_figure_count`): the claim's
+    figure must appear in the span on value AND unit-kind, all the claim's label anchors
+    must be present somewhere in the span, and if the claim names a fiscal period the span
+    must name that same period (a span naming no period does not conflict). This rescues an
+    ordinary multi-token label ("Property, plant and equipment was 450 crore … as at
+    March 31, 2023") whose comma / label-internal "and" fragmented the clause, and still
+    preserves wrong-year on a single-figure span (the period membership check bites),
+    without admitting any ambiguous multi-figure attribution (which never reaches here).
+    """
+    if figure not in typed_numeric_literals(evidence_text):
+        return False
+    if not claim_anchors <= anchor_tokens(evidence_text):
+        return False
+    if claim_periods:
+        span_periods = fiscal_periods(evidence_text)
+        if span_periods and not (claim_periods & span_periods):
             return False
     return True
 
