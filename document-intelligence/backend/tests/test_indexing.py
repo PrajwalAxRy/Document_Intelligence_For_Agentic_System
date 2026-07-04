@@ -131,7 +131,7 @@ def test_index_chunks_idempotent() -> None:
         # Pretend count matches — should skip upsert
         mock_client.count.return_value = MagicMock(count=2)
 
-        result = index_chunks(chunks)
+        result = index_chunks(chunks, _stored(indexable=True))  # type: ignore[arg-type]
 
     assert result == 2
     mock_client.upsert.assert_not_called()
@@ -158,7 +158,7 @@ def test_index_chunks_upserts_when_empty() -> None:
         mock_client.get_collections.return_value = MagicMock(collections=[])
         mock_client.count.return_value = MagicMock(count=0)
 
-        result = index_chunks(chunks, settings=mock_cfg)
+        result = index_chunks(chunks, _stored(indexable=True), settings=mock_cfg)  # type: ignore[arg-type]
 
     assert result == 2
     mock_client.upsert.assert_called()
@@ -204,6 +204,21 @@ def test_guard_indexable_allows_clean_version() -> None:
     from app.indexing.qdrant import guard_indexable
 
     guard_indexable(_stored(indexable=True))  # type: ignore[arg-type]  # no raise
+
+
+def test_index_chunks_requires_stored_no_bypass_form() -> None:
+    """The gate is non-bypassable: there is no call form that omits ``stored``.
+
+    ``stored`` is a REQUIRED positional parameter, so a caller cannot skip the
+    mandatory Parse QA gate by omitting it (the previous silent-bypass default).
+    Empty ``chunks`` short-circuits before any store access, so use a real chunk
+    to prove the missing-argument path raises at call time.
+    """
+    from app.indexing.qdrant import index_chunks
+
+    chunks = [_make_chunk("c1")]
+    with pytest.raises(TypeError):
+        index_chunks(chunks)  # type: ignore[call-arg]  # stored is mandatory
 
 
 def test_index_chunks_refuses_parse_gate_blocked_version() -> None:
@@ -274,7 +289,7 @@ def test_index_and_count_integration() -> None:
     chunk = _make_chunk()
     chunk.metadata.doc_version = doc_v  # type: ignore[misc]
 
-    index_chunks([chunk], settings=cfg)
+    index_chunks([chunk], _stored(indexable=True), settings=cfg)  # type: ignore[arg-type]
     count = count_by_doc_version(client, col, doc_v)
     assert count == 1
 

@@ -106,6 +106,21 @@ def test_dev_bypass_allowed_in_development(monkeypatch: pytest.MonkeyPatch) -> N
     assert s.environment == "development"
 
 
+def test_auth_disabled_refused_outside_development(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Disabling auth fully opens the confidential corpus; it must be refused in a
+    # non-development environment. Neutering this guard turns THIS test red.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+    with pytest.raises(ValidationError, match="auth_enabled"):
+        Settings(auth_enabled=False, environment="production", _env_file=None)  # type: ignore[call-arg]
+
+
+def test_auth_disabled_allowed_in_development(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A fully-open local run is permitted only in development (the one place for it).
+    s = _settings(monkeypatch, AUTH_ENABLED="false", ENVIRONMENT="development")
+    assert s.auth_enabled is False
+    assert s.environment == "development"
+
+
 def test_primary_parser_default_is_auto(monkeypatch: pytest.MonkeyPatch) -> None:
     # Default flips to an implemented, offline value ("auto" = content detection).
     # It flips to "mistral" only once the live OCR adapter lands.

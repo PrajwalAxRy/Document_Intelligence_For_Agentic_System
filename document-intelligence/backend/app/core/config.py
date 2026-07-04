@@ -4,14 +4,16 @@ All tunables (LLM/embedding/parser providers and keys, retrieval + judge + agent
 knobs, caching, security/auth, and feature flags) live on one Pydantic-settings
 :class:`Settings` model, loaded from the environment / ``.env`` and cached via
 :func:`get_settings`. A ``model_validator`` enforces cross-field invariants
-(required provider key present; the dev auth bypass refused outside development).
+(required provider key present; auth refused-off and the dev auth bypass both
+refused outside development).
 
 Feature-flag defaults are safety-critical and asserted by the config tests
 (``backend/tests/test_config.py``): ``hyde_enabled`` is OFF by default (HyDE
 fabricates numbers on financial docs), ``web_search_enabled`` is OFF (web facts
 are a distinct source class, never a silent override), ``auth_enabled`` is ON
-(RHPs are confidential), and the dev auth bypass (``auth_dev_bypass``) is refused
-by the ``model_validator`` outside a development environment — each of these is
+(RHPs are confidential) and cannot be turned off outside development, and the dev
+auth bypass (``auth_dev_bypass``) is refused by the ``model_validator`` outside a
+development environment — each of these is
 covered by an explicit test so neutering a guard turns the suite red, not green.
 """
 
@@ -148,9 +150,12 @@ class Settings(BaseSettings):
 
     # --- Security / access control (Milestone 7.3) ---
     # RHPs are CONFIDENTIAL pre-listing documents; access control + audit are the
-    # point, so auth is ON by default and cannot be disabled implicitly. AuthN is
-    # bearer-token based (opaque tokens hashed at rest); AuthZ scopes each
-    # principal to a set of document ids (deny-by-default).
+    # point, so auth is ON by default and cannot be disabled in a non-development
+    # environment: the model_validator below REFUSES auth_enabled=False unless
+    # environment=="development", so AUTH_ENABLED=false ENVIRONMENT=production fails
+    # at startup rather than silently opening the corpus. AuthN is bearer-token
+    # based (opaque tokens hashed at rest); AuthZ scopes each principal to a set of
+    # document ids (deny-by-default).
     auth_enabled: bool = True
     # Local-only escape hatch: when BOTH auth is enabled AND this is set, requests
     # with no credential resolve to a dev "admin" principal. It exists purely so a
@@ -193,6 +198,13 @@ class Settings(BaseSettings):
         if provider == LLMProvider.openai and not self.openai_api_key:
             raise ValueError(
                 "OPENAI_API_KEY is required when llm_provider=openai. " "Set it in your .env file."
+            )
+        if not self.auth_enabled and self.environment != "development":
+            raise ValueError(
+                "auth_enabled=False fully opens the confidential RHP corpus to "
+                "unauthenticated callers and refuses to run outside a development "
+                f"environment (environment={self.environment!r}). Set AUTH_ENABLED=true "
+                "(or run with ENVIRONMENT=development for a local open run)."
             )
         if self.auth_dev_bypass and self.environment != "development":
             raise ValueError(

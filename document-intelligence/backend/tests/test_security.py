@@ -430,3 +430,41 @@ def test_dev_bypass_refused_outside_development_at_auth_boundary(
             _FakeSettings(auth_enabled=True, auth_dev_bypass=True, environment="production"),  # type: ignore[arg-type]
         )
     assert exc.value.status_code == 401
+
+
+# ── Auth-disabled is DEVELOPMENT-ONLY (defense-in-depth at the auth boundary) ──────
+
+
+def test_auth_disabled_grants_admin_only_in_development(
+    audit: InMemoryAuditStore,
+) -> None:
+    # A fully-open local run (auth disabled) resolves to the dev admin — but only
+    # in a development environment.
+    from app.api.security import get_current_principal
+
+    principal = get_current_principal(
+        _no_auth_request(),  # type: ignore[arg-type]
+        _StubProvider(),  # type: ignore[arg-type]
+        audit,
+        _FakeSettings(auth_enabled=False, auth_dev_bypass=False, environment="development"),  # type: ignore[arg-type]
+    )
+    assert principal.is_admin
+
+
+def test_auth_disabled_refused_outside_development_at_auth_boundary(
+    audit: InMemoryAuditStore,
+) -> None:
+    # Even if a Settings were somehow built with auth disabled outside development
+    # (the config validator refuses this), the boundary must fail closed with 401
+    # rather than returning the wildcard dev-admin over the confidential corpus.
+    from app.api.errors import APIError
+    from app.api.security import get_current_principal
+
+    with pytest.raises(APIError) as exc:
+        get_current_principal(
+            _no_auth_request(),  # type: ignore[arg-type]
+            _StubProvider(),  # type: ignore[arg-type]
+            audit,
+            _FakeSettings(auth_enabled=False, auth_dev_bypass=False, environment="production"),  # type: ignore[arg-type]
+        )
+    assert exc.value.status_code == 401

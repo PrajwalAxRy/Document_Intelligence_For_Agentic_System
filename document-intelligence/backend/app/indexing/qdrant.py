@@ -130,8 +130,8 @@ def _chunk_to_payload(chunk: Chunk) -> dict[str, Any]:
 
 def index_chunks(
     chunks: list[Chunk],
+    stored: StoredDocument,
     *,
-    stored: StoredDocument | None = None,
     settings: Settings | None = None,
     batch_size: int = 100,
     vector_dim: int = _VECTOR_DIM,
@@ -140,17 +140,17 @@ def index_chunks(
 
     Idempotent: if all chunks for a doc_version are already indexed, skips upsert.
 
-    When ``stored`` is supplied it is passed through the mandatory Parse QA gate
+    ``stored`` is REQUIRED and is passed through the mandatory Parse QA gate
     (:func:`guard_indexable`) BEFORE any embedding/upsert: a version the gate
     hard-failed (``indexable=False``) raises :class:`ParseGateBlockedError` and
-    nothing is indexed. Callers on the real ingest→index path must supply
-    ``stored`` so the gate is enforced, not honored by accident.
+    nothing is indexed. Making the parameter mandatory (rather than optional) is
+    what makes the gate non-bypassable — there is no call form that skips it, so a
+    mis-parse can never reach the vector store by accident.
     """
     if not chunks:
         return 0
 
-    if stored is not None:
-        guard_indexable(stored)
+    guard_indexable(stored)
 
     cfg = settings or get_settings()
     client = get_client(cfg)

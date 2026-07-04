@@ -191,7 +191,11 @@ def get_current_principal(
     """Resolve the authenticated principal, or reject with 401.
 
     - Auth disabled (``auth_enabled=False``): resolves to an admin principal so a
-      fully-open local run is possible only by explicit, insecure config.
+      fully-open local run is possible only by explicit, insecure config — and
+      ONLY in a development environment. The config validator already refuses to
+      construct a non-development Settings with auth disabled; this is
+      defense-in-depth at the boundary so even a hand-built Settings cannot open
+      the corpus outside development. Fail closed (401) otherwise.
     - Dev bypass (development only): a missing credential resolves to the dev
       admin. Never available outside a development environment (config validator
       enforces this).
@@ -200,7 +204,10 @@ def get_current_principal(
       token).
     """
     if not settings.auth_enabled:
-        return _DEV_ADMIN
+        if settings.environment == "development":
+            return _DEV_ADMIN
+        _audit_auth_failure(audit, request, reason="auth_disabled_outside_development")
+        raise APIError(401, "unauthorized", "Missing bearer credential.")
 
     token = _extract_bearer(request)
 

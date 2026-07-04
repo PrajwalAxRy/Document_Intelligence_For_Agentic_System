@@ -88,7 +88,7 @@ def seed(doc_path: Path, *, skip_index: bool = False) -> SeedResult:
     chunks = _build_chunks(stored)
     log.info("seed_chunked", doc_version=stored.doc_version, chunk_count=len(chunks))
 
-    indexed, note = _maybe_index(chunks, skip_index=skip_index)
+    indexed, note = _maybe_index(chunks, stored, skip_index=skip_index)
 
     return SeedResult(
         doc_id=stored.doc_id,
@@ -107,12 +107,19 @@ def _build_chunks(stored: StoredDocument) -> list[Chunk]:
     return chunks
 
 
-def _maybe_index(chunks: list[Chunk], *, skip_index: bool) -> tuple[int | None, str]:
+def _maybe_index(
+    chunks: list[Chunk], stored: StoredDocument, *, skip_index: bool
+) -> tuple[int | None, str]:
     """Index into Qdrant when reachable + an embeddings key exists; else degrade.
 
     Returns ``(points_upserted_or_None, human_note)``. Any infrastructure gap
     (no Qdrant, no key, network error) is reported as a note and treated as a
     soft outcome — the seed still succeeds so offline tools remain usable.
+
+    ``stored`` is passed to :func:`index_chunks` so the mandatory Parse QA gate is
+    ENFORCED on the real seeding path: a hard-parse-QA-failed version
+    (``indexable=False``) raises :class:`ParseGateBlockedError` and is never
+    embedded/upserted.
     """
     if skip_index:
         return None, "indexing skipped (--skip-index)"
@@ -124,7 +131,7 @@ def _maybe_index(chunks: list[Chunk], *, skip_index: bool) -> tuple[int | None, 
     # no server is up.
     try:
         from app.core.config import get_settings
-        from app.indexing.qdrant import index_chunks
+        from app.indexing.qdrant import ParseGateBlockedError, index_chunks
     except Exception as exc:  # pragma: no cover - import-time env issues
         return None, f"indexing unavailable (import error: {exc})"
 
@@ -138,7 +145,12 @@ def _maybe_index(chunks: list[Chunk], *, skip_index: bool) -> tuple[int | None, 
         )
 
     try:
-        upserted = index_chunks(chunks, settings=settings)
+        upserted = index_chunks(chunks, stored, settings=settings)
+    except ParseGateBlockedError:
+        # A hard Parse-QA failure is NOT an infrastructure gap: it means the parse
+        # is untrustworthy and must never be indexed. Surface it as a hard failure
+        # so the operator resolves the parse rather than silently shipping it.
+        raise
     except Exception as exc:
         # Connection refused / collection error / auth — never fatal for the seed.
         return None, (
@@ -183,8 +195,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[seed] ERROR: document not found: {doc_path}", file=sys.stderr)
         return 2
 
+    from app.indexing.qdrant import ParseGateBlockedError
+
     try:
         result = seed(doc_path, skip_index=args.skip_index)
+    except ParseGateBlockedError as exc:
+        print(
+            f"[seed] ERROR: Parse QA gate blocked indexing: {exc}",
+            file=sys.stderr,
+        )
+        return 2
     except (ValueError, OSError) as exc:
         print(f"[seed] ERROR: {exc}", file=sys.stderr)
         return 2
