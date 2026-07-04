@@ -103,6 +103,11 @@ class RequestTrace(BaseModel):
     # abstention with this set is a degraded outcome, NOT a confident not-in-doc
     # answer — the distinction must survive into the auditable trace.
     retrieval_degraded: bool = False
+    # True when the LLM tier degraded (tool-call / compose raised an outage) and the
+    # run fell back to abstention. The analogue of retrieval_degraded for the LLM
+    # tier: an abstention with this set means "the LLM could not run", NOT "the
+    # document lacks the answer".
+    llm_degraded: bool = False
 
     # The pinned models/parser/prompt/app version behind the answer (Milestone
     # 7.5). Recording it on the trace makes the reproducibility stamp part of the
@@ -149,6 +154,7 @@ class RequestTrace(BaseModel):
             "flagged_numeric_count": self.flagged_numeric_count,
             "budget_exceeded": self.budget_exceeded,
             "retrieval_degraded": self.retrieval_degraded,
+            "llm_degraded": self.llm_degraded,
             "prompt_version": (
                 scrub(self.version_manifest.prompt_version) if self.version_manifest else None
             ),
@@ -255,6 +261,7 @@ def trace_from_agent_answer(
     trace.flagged_numeric_count = count_flagged_numerics(answer)
     trace.budget_exceeded = answer.budget_exceeded
     trace.retrieval_degraded = answer.retrieval_degraded
+    trace.llm_degraded = answer.llm_degraded
     trace.version_manifest = answer.version_manifest
     trace.tokens_in = tokens_in
     trace.tokens_out = tokens_out

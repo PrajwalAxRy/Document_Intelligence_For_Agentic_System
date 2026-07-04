@@ -372,7 +372,9 @@ def test_unit_suffixed_figures_are_extracted() -> None:
     assert _numbers("1024d and 768d") == {"1024d", "768d"}
     assert _numbers("40pp advantage") == {"40pp"}
     assert _numbers("spread of 12bps") == {"12bps"}
-    assert _numbers("cost ₹40cr this year") == {"40cr"}
+    # The currency symbol is now PRESERVED as part of the figure (finding 2), so a
+    # currency swap is caught; the unit suffix is still kept too.
+    assert _numbers("cost ₹40cr this year") == {"₹40cr"}
     assert _numbers("a 3.5x multiple") == {"3.5x"}
     assert _numbers("54% overall") == {"54%"}
 
@@ -439,6 +441,84 @@ def test_two_way_bare_number_does_not_satisfy_percentage_gold() -> None:
     assert not ok
     assert "54%" in missing
     assert "54" in fabricated
+
+
+# ── Ordinal day + currency-symbol extraction (finding 2) ────────────────────────
+
+
+def test_ordinal_day_figures_are_extracted() -> None:
+    """Ordinal DAY figures ("20th", "3rd", "1st", "22nd") are numeric claims and
+    must be extracted with their ordinal suffix preserved — previously the day was
+    eaten and only the year survived (finding 2)."""
+    assert _numbers("December 20th, 2024") == {"20th", "2024"}
+    assert _numbers("the 3rd of March") == {"3rd"}
+    assert _numbers("1st and 22nd") == {"1st", "22nd"}
+    # A bare "20" and an ordinal "20th" are distinct claims.
+    assert _numbers("20") != _numbers("20th")
+
+
+def test_date_day_substitution_is_caught() -> None:
+    """Corrupting the ordinal day (20th -> 25th) must FAIL the two-way check; the
+    year is a separate figure and is unaffected (finding 2)."""
+    gold = "It was published on December 20th, 2024."
+    good = "It was published on December 20th, 2024."
+    corrupt = "It was published on December 25th, 2024."
+
+    ok_good, miss_good, fab_good = numeric_fidelity_two_way(gold, good)
+    assert ok_good and not miss_good and not fab_good
+
+    ok_bad, miss_bad, fab_bad = numeric_fidelity_two_way(gold, corrupt)
+    assert not ok_bad
+    assert "20th" in miss_bad
+    assert "25th" in fab_bad
+
+
+def test_currency_symbol_is_preserved() -> None:
+    """A leading currency symbol is preserved as part of the figure so a bare
+    number never reconciles with a currency amount, and symbols are distinct
+    (finding 2)."""
+    assert _numbers("cost below $0.01 today") == {"$0.01"}
+    assert _numbers("₹40cr in revenue") == {"₹40cr"}
+    assert _numbers("$0.01") != _numbers("0.01")
+    assert _numbers("$0.01") != _numbers("₹0.01")
+
+
+def test_currency_swap_is_caught() -> None:
+    """Swapping a currency symbol for a word ("$0.01" -> "EUR 0.01") must FAIL: the
+    symbol is present on one side only, so the amounts do not reconcile (finding 2).
+    The bare token count ("190,000") is unaffected."""
+    gold = "Under $0.01 for roughly 190,000 tokens."
+    swap = "Under EUR 0.01 for roughly 190,000 tokens."
+    ctx = "cost below $0.01 for roughly 190,000 tokens"
+
+    ok, missing, fabricated = numeric_fidelity_two_way(gold, swap, context=ctx)
+    assert not ok
+    assert "$0.01" in missing  # the symbol-bearing gold figure not reproduced
+    assert "0.01" in fabricated  # the bare EUR amount is not grounded
+
+
+def test_clean_currency_and_date_fixtures_pass() -> None:
+    """No false positives on clean fixtures: an unchanged currency amount and an
+    unchanged date reconcile, and a model name / thousands separator stay clean."""
+    # Clean currency + thousands separator.
+    ok_cur, _, _ = numeric_fidelity_two_way(
+        "Under $0.01 for roughly 190,000 tokens.",
+        "Under $0.01 for roughly 190,000 tokens.",
+        context="cost below $0.01 for roughly 190,000 tokens",
+    )
+    assert ok_cur
+    # Clean date.
+    ok_date, _, _ = numeric_fidelity_two_way(
+        "Published December 20th, 2024.",
+        "Published December 20th, 2024.",
+        context="By Jacky Liang December 20th, 2024",
+    )
+    assert ok_date
+    # Model-name digits are not claims -> nothing to reconcile, passes.
+    ok_model, _, _ = numeric_fidelity_two_way(
+        "It uses text-embedding-3-small.", "It uses text-embedding-3-small."
+    )
+    assert ok_model
 
 
 # ── Retrieval metric passthrough on aggregation ─────────────────────────────────

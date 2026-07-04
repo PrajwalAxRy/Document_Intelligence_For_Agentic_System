@@ -39,10 +39,9 @@ if not _in_venv():
 sys.path.insert(0, str(_BACKEND))
 sys.path.insert(0, str(Path(__file__).parent))
 
-from corpus import SAMPLE_DOC, build_eval_chunks  # noqa: E402
-
-from app.models.eval import GoldenSet  # noqa: E402
 from app.models.chunks import Chunk, ChunkMetadata, ChunkType  # noqa: E402
+from app.models.eval import GoldenSet  # noqa: E402
+from corpus import SAMPLE_DOC, build_eval_chunks  # noqa: E402
 
 GOLDEN_DIR = Path(__file__).parent / "golden"
 REPORTS_DIR = Path(__file__).parent / "reports"
@@ -103,7 +102,9 @@ def _load_chunks_from_docs(docs_dir: Path) -> list[Chunk]:
 
 
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
-    dot = sum(x * y for x, y in zip(a, b))
+    # strict=True: the two vectors are from the same embedding model and MUST be the
+    # same dimension — a length mismatch is a bug, not something to silently truncate.
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
     norm_a = sum(x * x for x in a) ** 0.5
     norm_b = sum(x * x for x in b) ** 0.5
     if norm_a == 0 or norm_b == 0:
@@ -197,7 +198,9 @@ def _evaluate_candidate(
         else:
             return {"error": f"Unknown provider: {provider_str}", "skipped": True}
 
-        chunk_vecs_with_ids = list(zip([c.chunk_id for c in chunks], chunk_vecs))
+        # strict=True: one embedding vector per chunk — a length mismatch means the
+        # provider dropped/added rows and the id↔vector alignment is broken.
+        chunk_vecs_with_ids = list(zip([c.chunk_id for c in chunks], chunk_vecs, strict=True))
 
         recalls: list[float] = []
         mrrs: list[float] = []

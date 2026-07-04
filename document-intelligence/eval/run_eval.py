@@ -104,9 +104,8 @@ def _make_retrieval_pipeline(rerank: bool = False):  # type: ignore[no-untyped-d
         if _state.get("ready"):
             return True
         try:
-            from corpus import SAMPLE_DOC, build_eval_chunks
-
             from app.retrieval.sparse import build_bm25_index
+            from corpus import SAMPLE_DOC, build_eval_chunks
 
             if not SAMPLE_DOC.exists():
                 print(
@@ -226,11 +225,10 @@ def _make_agent_pipeline():  # type: ignore[no-untyped-def]
         if _state.get("ready"):
             return True
         try:
-            from corpus import SAMPLE_DOC, build_eval_chunks
-
             from app.core.config import get_settings
             from app.reasoning.tools import ToolContext
             from app.retrieval.sparse import build_bm25_index
+            from corpus import SAMPLE_DOC, build_eval_chunks
 
             if not SAMPLE_DOC.exists():
                 print("  [WARN] eval/sample_docs/tiger.txt not found — agent pipeline unavailable")

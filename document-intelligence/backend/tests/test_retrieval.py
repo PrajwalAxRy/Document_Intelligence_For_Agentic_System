@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from app.models.chunks import Chunk, ChunkMetadata, ChunkType
 from app.models.retrieval import SearchResult
-from app.retrieval.expansion import assert_hyde_off, expand_results
+from app.retrieval.expansion import HydeEnabledError, assert_hyde_off, expand_results
 from app.retrieval.reranker import (
     CohereReranker,
     Reranker,
@@ -361,8 +361,12 @@ def test_hyde_off_by_default() -> None:
 
 
 def test_hyde_on_raises() -> None:
-    """assert_hyde_off must raise when hyde_enabled=True."""
+    """assert_hyde_off must raise HydeEnabledError when hyde_enabled=True.
+
+    An explicit exception (not a bare assert) so the guard survives ``python -O``,
+    where asserts are stripped — HyDE-off is a non-negotiable.
+    """
     mock_cfg = MagicMock()
     mock_cfg.hyde_enabled = True
-    with pytest.raises(AssertionError, match="HyDE must remain OFF"):
+    with pytest.raises(HydeEnabledError, match="HyDE must remain OFF"):
         assert_hyde_off(mock_cfg)

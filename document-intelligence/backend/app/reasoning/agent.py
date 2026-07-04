@@ -253,6 +253,7 @@ def run_agent(
     tool_calls_used = 0
     budget_exceeded = False
     retrieval_degraded = False
+    llm_degraded = False
     final_text: str | None = None
 
     for iteration in range(max_iterations):
@@ -271,6 +272,10 @@ def run_agent(
             )
         except Exception as exc:  # LLM unavailable — degrade to abstention, don't crash.
             log.warning("agent_tool_call_failed", error=str(exc), iteration=iteration)
+            # An LLM-tier outage taints the run: an abstention that follows must be
+            # reported as degraded (LLM could not run), distinct from a confident
+            # not-in-document answer — mirroring the retrieval_degraded signal.
+            llm_degraded = True
             break
 
         # A plain string means the model composed a final answer.
@@ -311,9 +316,14 @@ def run_agent(
     doc_results = _dedupe_results(doc_results)
 
     # If the loop ended without a composed answer (LLM error, or the guard bit on a
-    # tool attempt), do a single final compose from the gathered evidence.
+    # tool attempt), do a single final compose from the gathered evidence. A compose
+    # that fails on an LLM outage also marks the run llm_degraded.
     if final_text is None:
-        final_text = _compose_fallback(question, doc_results, sys_prompt, model, cfg)
+        final_text, compose_llm_error = _compose_fallback(
+            question, doc_results, sys_prompt, model, cfg
+        )
+        if compose_llm_error:
+            llm_degraded = True
 
     grounded = grounding.ground_answer(
         final_text, doc_results, request=question, calc_results=calc_results
@@ -327,6 +337,7 @@ def run_agent(
         budget_exceeded=budget_exceeded,
         abstained=grounded.abstained,
         retrieval_degraded=retrieval_degraded,
+        llm_degraded=llm_degraded,
         doc_citations=sum(1 for c in citations if c.source_class == SourceClass.document),
         web_citations=sum(1 for c in citations if c.source_class == SourceClass.web),
         calc_citations=sum(1 for c in citations if c.source_class == SourceClass.calculation),
@@ -342,6 +353,7 @@ def run_agent(
         tool_calls_used=tool_calls_used,
         budget_exceeded=budget_exceeded,
         retrieval_degraded=retrieval_degraded,
+        llm_degraded=llm_degraded,
         # Stamp the pinned models/parser/prompt/app version behind THIS turn from
         # the same settings the loop ran under, so the answer is reproducible.
         version_manifest=build_version_manifest(cfg),
@@ -354,15 +366,17 @@ def _compose_fallback(
     system: str,
     model: str | None,
     cfg: Settings,
-) -> str:
+) -> tuple[str, bool]:
     """Compose a final answer from gathered evidence when the loop stopped early.
 
     Used when the guard bit on a tool attempt or the LLM tool-call round errored.
-    Returns an empty string on failure — the grounding layer then abstains rather
-    than fabricating.
+    Returns ``(text, llm_error)``: an empty ``text`` means the grounding layer will
+    abstain rather than fabricate; ``llm_error`` is True only when the compose
+    itself failed on an LLM outage (so the caller can mark the run llm_degraded).
+    A missing-evidence early return is NOT an LLM error.
     """
     if not doc_results:
-        return ""
+        return "", False
     evidence = "\n".join(f"[{r.chunk_id}] {r.text.strip()[:400]}" for r in doc_results[:12])
     prompt = (
         f"Question: {question}\n\n"
@@ -371,12 +385,15 @@ def _compose_fallback(
         "evidence above. If it does not answer the question, say you don't know."
     )
     try:
-        return llm.complete(
-            [{"role": "user", "content": prompt}],
-            system=system,
-            model=model,
-            settings=cfg,
+        return (
+            llm.complete(
+                [{"role": "user", "content": prompt}],
+                system=system,
+                model=model,
+                settings=cfg,
+            ),
+            False,
         )
     except Exception as exc:  # pragma: no cover - defensive
         log.warning("agent_compose_fallback_failed", error=str(exc))
-        return ""
+        return "", True

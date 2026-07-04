@@ -342,6 +342,26 @@ def test_security_scrub_masks_credential_shapes_and_truncates_text() -> None:
     assert "chars]" in scrubbed  # truncation marker
 
 
+def test_security_scrub_masks_modern_key_and_jwt_shapes() -> None:
+    """Finding 6: the sk- pattern must not stop at the first '-' (so 'sk-proj-...'
+    is masked WHOLE), and the bearer/JWT char class must include base64 '+/=' and
+    url-safe '-_' so a JWT is fully masked, not partially."""
+    # sk-proj-... : the '-' after 'proj' must NOT terminate the mask.
+    proj_key = "sk-proj-ABC123def456-XYZ789ghi012"
+    scrubbed_proj = scrub(f"key is {proj_key}")
+    assert proj_key not in scrubbed_proj
+    assert "proj" not in scrubbed_proj  # the trailing segment is gone, not left bare
+
+    # A JWT-shaped bearer (standard base64 with +/=, and dots between segments).
+    jwt = "eyJhbGciOi.JIUzI1NiIsIn+R5cCI6/IkpXVCJ9.abc-DEF_123="
+    scrubbed_jwt = scrub(f"Authorization: Bearer {jwt}")
+    assert jwt not in scrubbed_jwt
+    # No fragment of the token payload survives (e.g. the base64 chars that the old
+    # class excluded must not be left dangling).
+    assert "JIUzI1NiIsIn" not in scrubbed_jwt
+    assert "abc-DEF_123=" not in scrubbed_jwt
+
+
 def test_security_no_secret_or_raw_text_in_audit_or_trace_logs(
     store: InMemoryDocumentStore, audit: InMemoryAuditStore
 ) -> None:

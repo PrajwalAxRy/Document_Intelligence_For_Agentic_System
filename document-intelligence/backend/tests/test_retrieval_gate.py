@@ -18,7 +18,7 @@ from unittest.mock import patch
 import pytest
 from app.models.chunks import Chunk, ChunkMetadata, ChunkType
 from app.models.retrieval import SearchResult
-from app.retrieval.expansion import assert_hyde_off
+from app.retrieval.expansion import HydeEnabledError, assert_hyde_off
 from app.retrieval.rrf import rrf_fuse
 from app.retrieval.sparse import bm25_search, build_bm25_index
 
@@ -165,7 +165,8 @@ class TestConfigGate:
 
         cfg = MagicMock()
         cfg.hyde_enabled = True
-        with pytest.raises(AssertionError):
+        # Explicit exception (not a bare assert) so the guard survives python -O.
+        with pytest.raises(HydeEnabledError):
             assert_hyde_off(cfg)
 
     def test_reranker_enabled_by_default_in_config(self) -> None:

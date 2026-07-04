@@ -23,14 +23,29 @@ from app.models.structure import DocumentTree
 log = get_logger(__name__)
 
 
+class HydeEnabledError(RuntimeError):
+    """Raised when the non-negotiable HyDE-off guard finds HyDE enabled.
+
+    A dedicated exception (not a bare ``assert``) so the guard holds even under
+    ``python -O``, where ``assert`` statements are stripped. HyDE staying OFF by
+    default is an architecture non-negotiable, so its guard must never be optimised
+    away.
+    """
+
+
 def assert_hyde_off(settings: Settings | None = None) -> None:
-    """Raise if HyDE has been accidentally enabled (guard for Phase 3 gate)."""
+    """Raise :class:`HydeEnabledError` if HyDE has been accidentally enabled.
+
+    Uses an explicit ``raise`` rather than ``assert`` so the guard survives
+    ``python -O`` (assert-stripping); the HyDE-off default is a non-negotiable.
+    """
     cfg = settings or get_settings()
-    assert not cfg.hyde_enabled, (
-        "HyDE must remain OFF by default (hyde_enabled=False). "
-        "It consistently underperforms on financial documents with exact tokens. "
-        "Enable only behind a named eval toggle after validation."
-    )
+    if cfg.hyde_enabled:
+        raise HydeEnabledError(
+            "HyDE must remain OFF by default (hyde_enabled=False). "
+            "It consistently underperforms on financial documents with exact tokens. "
+            "Enable only behind a named eval toggle after validation."
+        )
 
 
 def expand_results(

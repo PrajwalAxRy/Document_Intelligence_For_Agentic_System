@@ -623,6 +623,47 @@ def test_agent_run_surfaces_retrieval_degraded(
     assert trace.log_fields()["retrieval_degraded"] is True
 
 
+def test_agent_run_surfaces_llm_degraded(monkeypatch: pytest.MonkeyPatch, ctx: ToolContext) -> None:
+    """An LLM-tier outage during the run marks the answer AND its trace llm_degraded.
+
+    An abstention forced by an LLM outage (finding 5) must be distinguishable from a
+    confident not-in-document abstention — the degraded signal propagates from the
+    loop to the answer and into the auditable request trace, mirroring the retrieval
+    path. It is DISTINCT from a clean abstention, which leaves the flag False.
+    """
+    from app.core.tracing import RequestTrace, trace_from_agent_answer
+
+    def boom(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("anthropic 503 unavailable")
+
+    monkeypatch.setattr(llm, "tool_call", boom)
+
+    answer = agent.run_agent("What is the revenue?", ctx)
+
+    assert answer.llm_degraded is True
+    assert answer.abstained is True  # abstained, but NOT a confident abstention
+    assert answer.retrieval_degraded is False  # this outage is LLM-tier, not retrieval
+
+    trace = trace_from_agent_answer(RequestTrace(endpoint="/chat"), answer)
+    assert trace.llm_degraded is True
+    assert trace.log_fields()["llm_degraded"] is True
+
+
+def test_clean_abstention_is_not_llm_degraded(
+    monkeypatch: pytest.MonkeyPatch, ctx: ToolContext
+) -> None:
+    """A CLEAN not-in-document abstention (the model composes an "I don't know"
+    with no LLM error) must NOT set llm_degraded — the flag distinguishes an outage
+    from a confident abstention (finding 5)."""
+    _script_tool_call(monkeypatch, ["I don't know based on the document."])
+
+    answer = agent.run_agent("What is the CEO's shoe size?", ctx)
+
+    assert answer.abstained is True
+    assert answer.llm_degraded is False
+    assert answer.retrieval_degraded is False
+
+
 # ── Web-search provider: fail-fast when enabled + misconfigured ────────────────
 
 

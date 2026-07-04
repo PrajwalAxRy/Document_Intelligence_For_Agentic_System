@@ -44,6 +44,17 @@ jobs:
         working-directory: document-intelligence/backend
         run: uv run mypy app
 
+      # The eval/ tree lives outside backend/, so the backend lint steps above do
+      # not cover it. Lint & format-check it too (using the backend ruff/black
+      # config so the same rules apply) so eval code quality is enforced on every PR.
+      - name: Lint eval/ (ruff)
+        working-directory: document-intelligence
+        run: uv --project backend run ruff check --config backend/pyproject.toml eval
+
+      - name: Format check eval/ (black)
+        working-directory: document-intelligence
+        run: uv --project backend run black --check --config backend/pyproject.toml eval
+
       - name: Run tests
         working-directory: document-intelligence/backend
         run: uv run pytest

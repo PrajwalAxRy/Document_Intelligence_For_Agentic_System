@@ -40,9 +40,13 @@ _FINGERPRINT_SALT = b"rhp-audit-redaction-v1"
 _MAX_LOGGED_TEXT = 80
 
 # Credential-shaped patterns to mask if they ever appear inside a logged string.
+# The bearer and sk- char classes include ``-``, ``+``, ``/`` and ``=`` so modern
+# key shapes are masked WHOLE: ``sk-proj-...`` (the ``-`` after ``proj`` no longer
+# terminates the match) and base64/base64url JWTs (which use ``-_`` in url-safe form
+# and ``+/=`` in standard form, plus ``.`` between segments).
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?i)\bbearer\s+[a-z0-9._\-]+"),  # Authorization: Bearer <token>
-    re.compile(r"\bsk-[a-zA-Z0-9]{8,}"),  # OpenAI-style secret keys
+    re.compile(r"(?i)\bbearer\s+[a-z0-9._\-+/=]+"),  # Authorization: Bearer <token/JWT>
+    re.compile(r"\bsk-[a-zA-Z0-9._\-+/=]{8,}"),  # OpenAI-style keys incl. sk-proj-...
     re.compile(r"(?i)\b(api[_-]?key|token|secret|password)\s*[=:]\s*\S+"),
 )
 

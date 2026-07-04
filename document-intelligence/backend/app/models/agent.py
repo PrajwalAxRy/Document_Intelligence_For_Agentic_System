@@ -60,6 +60,13 @@ class AgentAnswer(BaseModel):
     disambiguates an abstention forced by a broken backend from a confident
     not-in-document answer: an abstention with ``retrieval_degraded=True`` means
     "retrieval could not run", NOT "the document lacks the answer".
+
+    ``llm_degraded`` is the analogous signal for the LLM tier: True when the model
+    tool-call / compose step raised (LLM outage / rate-limit) and the run fell back
+    to abstention. Like ``retrieval_degraded`` it disambiguates an abstention forced
+    by a broken backend ("the LLM could not run") from a confident not-in-document
+    answer ("the document lacks the answer"). Without it an LLM outage looked
+    identical to a clean not-in-doc abstention on the trace.
     """
 
     question: str
@@ -71,6 +78,7 @@ class AgentAnswer(BaseModel):
     tool_calls_used: int = 0
     budget_exceeded: bool = False
     retrieval_degraded: bool = False
+    llm_degraded: bool = False
     version_manifest: VersionManifest = Field(default_factory=build_version_manifest)
 
     @property

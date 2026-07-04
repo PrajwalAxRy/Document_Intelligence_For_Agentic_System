@@ -308,6 +308,39 @@ class TestGenerationGate:
         numeric_failures = [c for c in result.failures if c.metric == "numeric_fidelity"]
         assert {c.slice_name for c in numeric_failures} == {"synthesis-008"}
 
+    def test_generation_gate_bites_on_date_day_substitution(self, golden) -> None:  # type: ignore[no-untyped-def]
+        """FINDING 2: substituting the ordinal DAY of a date must FAIL the gate.
+        fact-006's gold answer asserts "December 20th, 2024"; previously the "20th"
+        day was eaten by the extractor (only "2024" survived) so flipping it to
+        "25th" PASSED. It must now fail with a per-item numeric failure on that item,
+        and the clean fixture must still pass.
+        """
+        fixture = copy.deepcopy(gate_mod.load_recorded_generation())
+        target = next(r for r in fixture["records"] if r["item_id"] == "fact-006")
+        assert "20th" in (target["predicted_answer"] or "")
+        target["predicted_answer"] = target["predicted_answer"].replace("20th", "25th")
+
+        result = gate_mod.evaluate_generation_gate(golden, fixture)
+        assert not result.passed, gate_mod.format_gate_table(result)
+        numeric_failures = [c for c in result.failures if c.metric == "numeric_fidelity"]
+        assert {c.slice_name for c in numeric_failures} == {"fact-006"}
+        assert "20th" in numeric_failures[0].reason
+
+    def test_generation_gate_bites_on_currency_swap(self, golden) -> None:  # type: ignore[no-untyped-def]
+        """FINDING 2: swapping the currency SYMBOL for a word must FAIL the gate.
+        table-009's gold answer asserts "$0.01"; previously the "$" was stripped so
+        "$0.01" -> "EUR 0.01" PASSED. It must now fail with a per-item numeric
+        failure on that item (the symbol-bearing gold figure is not reproduced)."""
+        fixture = copy.deepcopy(gate_mod.load_recorded_generation())
+        target = next(r for r in fixture["records"] if r["item_id"] == "table-009")
+        assert "$0.01" in (target["predicted_answer"] or "")
+        target["predicted_answer"] = target["predicted_answer"].replace("$0.01", "EUR 0.01")
+
+        result = gate_mod.evaluate_generation_gate(golden, fixture)
+        assert not result.passed, gate_mod.format_gate_table(result)
+        numeric_failures = [c for c in result.failures if c.metric == "numeric_fidelity"]
+        assert {c.slice_name for c in numeric_failures} == {"table-009"}
+
     def test_generation_gate_bites_on_all_digits_corrupted(self, golden) -> None:  # type: ignore[no-untyped-def]
         """Coarser case retained: corrupting EVERY digit must also fail (belt and
         braces alongside the single-number case above)."""
