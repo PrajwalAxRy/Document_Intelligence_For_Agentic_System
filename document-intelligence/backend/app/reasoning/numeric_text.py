@@ -31,19 +31,86 @@ _FISCAL_YEAR_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Quarter tokens with a calendar year: ``Q1 2023``, ``Q3-2022``, ``Q4 FY23``-less
+# variants. The whole token (quarter + year) is a date, not a financial magnitude,
+# so it is stripped before literal extraction (finding 4).
+_QUARTER_YEAR_RE = re.compile(
+    r"\bQ[1-4]\s*[-/]?\s*(?:19|20)\d{2}\b",
+    re.IGNORECASE,
+)
+
+# A bare 4-digit calendar year (1900–2099) that reads as a YEAR, not a magnitude.
+# Conservative (finding 4): only stripped when it is
+#   * adjacent to a date/period word (in/for/during/year/fiscal/ended/as of/…), OR
+#   * introduced by ``Q<n>`` (handled above), OR
+#   * a standalone parenthesised year e.g. "(2023)".
+# A stray 4-digit financial figure (e.g. "1,250" — has grouping) or a year-shaped
+# number used as a magnitude with a scale word ("2020 crore") is NOT stripped: the
+# scale word / grouping marks it as a genuine figure. We therefore only strip a
+# 4-digit year token when a date-context word sits immediately before or after it.
+# Single-token date-context words (no multi-word phrases: the lookbehind branch
+# below requires a fixed-width pattern). ``as of`` etc. are intentionally omitted
+# to keep the year-strip conservative and the lookbehind fixed-width.
+_DATE_CONTEXT = (
+    r"in|for|during|by|since|until|till|through|year|years|yr|fiscal|calendar|"
+    r"cy|ended|ending|ends|end|dated|the"
+)
+# Scale words that, if they immediately follow a year-shaped number, mark it as a
+# genuine magnitude ("2020 crore") rather than a calendar year — never strip those.
+_SCALE_WORD_AFTER = (
+    r"crore|crores|cr|lakh|lakhs|lac|lacs|million|millions|mn|billion|billions|bn|"
+    r"thousand|thousands|percent|%"
+)
+# Variable-width lookbehind is unsupported, so the "date-word THEN year" branch
+# consumes the date word into group 1 and re-emits it (see :func:`strip_fiscal_years`)
+# while dropping the year. The other branches use fixed-width lookbehind/lookahead.
+_BARE_YEAR_RE = re.compile(
+    rf"(?:\b({_DATE_CONTEXT})\s+(?:19|20)\d{{2}}(?!\s+(?:{_SCALE_WORD_AFTER})\b))"
+    rf"|(?:\b(?:19|20)\d{{2}}(?=\s(?:{_DATE_CONTEXT})\b))"  # year THEN date-word
+    rf"|(?:(?<=\()(?:19|20)\d{{2}}(?=\)))",  # parenthesised standalone year
+    re.IGNORECASE,
+)
+
+
+def _strip_bare_year(match: re.Match[str]) -> str:
+    """Replace a matched bare-year token, preserving a leading date word if present.
+
+    The "date-word THEN year" branch captured the date word (group 1) so we can keep
+    it while dropping only the year digits; the other branches captured nothing and
+    collapse to a space.
+    """
+    lead = match.group(1)
+    return f"{lead} " if lead else " "
+
+
 # Numeric literals: integers/decimals with optional thousands separators (Western
 # ``1,200`` and Indian ``1,20,000``) or a decimal part.
 _NUMBER_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
 
 
 def strip_fiscal_years(text: str) -> str:
-    """Remove fiscal-period tokens so their digits are not read as figures.
+    """Remove fiscal-/calendar-period tokens so their digits are not read as figures.
 
     ``"Revenue was 120 crore in FY23"`` → ``"Revenue was 120 crore in "`` — the
     ``23`` of ``FY23`` no longer pollutes the numeric-literal set, while the real
     figure ``120`` is untouched.
+
+    Finding 4 extends this beyond ``FY``-adjacent years to two more date-only tokens
+    so a stray year can never masquerade as an accounted-for magnitude:
+
+    - quarter tokens with a year (``Q1 2023``); and
+    - a bare 4-digit calendar year (1900–2099) that reads as a YEAR — i.e. it is
+      adjacent to a date/period word (``in 2023``, ``2022 fiscal``) or is a
+      standalone parenthesised year (``(2023)``).
+
+    It stays conservative: a 4-digit number that reads as a genuine financial
+    magnitude (thousands-grouped ``1,250``; or carrying a scale word, ``2020 crore``)
+    is left intact — only unambiguous year tokens are removed.
     """
-    return _FISCAL_YEAR_RE.sub(" ", text)
+    out = _FISCAL_YEAR_RE.sub(" ", text)
+    out = _QUARTER_YEAR_RE.sub(" ", out)
+    out = _BARE_YEAR_RE.sub(_strip_bare_year, out)
+    return out
 
 
 def numeric_literals(text: str, *, strip_fy: bool = True) -> set[Decimal]:

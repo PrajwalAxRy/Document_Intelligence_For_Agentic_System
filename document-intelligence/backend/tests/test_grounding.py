@@ -475,6 +475,111 @@ def test_grounding_numeric_tokens_ignore_fiscal_year() -> None:
     assert grounding._numeric_tokens("Compared FY2023 to FY22.") == set()
 
 
+# ── Finding 2: scale-word reconciliation (crore vs lakh = 100x error) ─────────
+
+
+def test_grounding_scale_mismatch_crore_vs_lakh_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CRITICAL (finding 2): a lenient judge says YES, but the claim asserts '120
+    crore' while the span states '120 lakh' — a 100x magnitude error. The scale gate
+    (same value AND same scale required) drops it: bare Decimal equality alone would
+    wrongly admit it."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "Revenue was 120 lakh in FY23.")]
+    ga = grounding.ground_answer("Revenue was 120 crore. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+def test_grounding_scale_match_survives(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Companion (finding 2): the SAME value WITH the SAME scale present in the span
+    survives — the scale gate is not refusing all scaled figures, only mismatches."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "Revenue was 120 crore in FY23.")]
+    ga = grounding.ground_answer("Revenue was 120 crore. [chunk-1]", results)
+
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+    assert ga.claims[0].verdict == SupportVerdict.supported
+
+
+def test_grounding_scale_present_in_span_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (finding 2): scale present on the claim AND present at the same value
+    in the span (amid other figures) survives."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "Revenue was 120 crore in FY23 and 100 crore in FY22.")]
+    ga = grounding.ground_answer("Revenue was 120 crore in FY23. [chunk-1]", results)
+
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+
+
+# ── Finding 3: worded numeric magnitudes must not bypass the gate ─────────────
+
+
+def test_grounding_worded_magnitude_absent_from_span_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MAJOR (finding 3): 'five hundred crore' yields no DIGIT literals, so the old
+    digit-only gate returned True and (judge YES) admitted it against an unrelated
+    span. The number-word presence gate drops it: the worded magnitude is absent from
+    the span."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "The company sells cement across three states.")]
+    ga = grounding.ground_answer("The company earned five hundred crore. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+def test_grounding_worded_magnitude_present_in_span_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (finding 3): the same worded magnitude present verbatim in the cited
+    span survives — presence-in-span is the gate, fail-closed but not over-refusing."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "The company earned five hundred crore in FY23.")]
+    ga = grounding.ground_answer("The company earned five hundred crore. [chunk-1]", results)
+
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+
+
+# ── Finding 4: bare calendar years / quarters are not accounted-for figures ────
+
+
+def test_grounding_bare_calendar_year_not_a_free_number(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 4: a fabricated '2023 crore' must NOT be admitted because the span
+    mentions the calendar year 2023. In date context the year is stripped, so it is
+    not an asserted figure; the claim's '2023' figure is unaccounted and dropped."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "Revenue rose sharply in 2023 across all segments.")]
+    ga = grounding.ground_answer("Revenue was 2023 crore. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+def test_grounding_numeric_tokens_ignore_calendar_year_and_quarter() -> None:
+    """Direct (finding 4): bare calendar years in a date context and ``Q1 2023``
+    tokens contribute no digits, while a genuine grouped magnitude is untouched."""
+    from decimal import Decimal
+
+    assert grounding._numeric_tokens("Revenue grew in 2023 sharply.") == set()
+    assert grounding._numeric_tokens("Sales in Q1 2023 were strong.") == set()
+    # A genuine grouped magnitude is still a figure.
+    assert grounding._numeric_tokens("The value 1,250 was reported.") == {Decimal("1250")}
+
+
 # ── Support-response parsing edge cases ───────────────────────────────────────
 
 

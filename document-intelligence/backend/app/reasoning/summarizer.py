@@ -191,7 +191,17 @@ _FISCAL_YEAR_TOKEN_RE = re.compile(r"F\.?Y\.?\s*\d{2,4}(?:\s*[-/]\s*\d{2,4})?", 
 # common list/coordination separators. We split a source claim into clauses so
 # that a number and the label it belongs to must co-occur in ONE clause, rather
 # than merely appearing somewhere in the whole (possibly multi-metric) claim.
-_CLAUSE_SPLIT_RE = re.compile(r"[.;,]|\band\b", re.IGNORECASE)
+#
+# CRITICAL (finding 1 regression): a ``.`` or ``,`` that sits BETWEEN two digits is
+# a decimal point or a thousands separator (``1,200``, ``12.5``, Indian
+# ``1,20,000``), NOT a clause boundary. Splitting on it shreds a grouped/decimal
+# figure ("1,200 crore" → ["1", "200 crore"]) and then no clause contains the whole
+# number, so a FAITHFUL numeric claim is wrongly dropped. We therefore only treat a
+# ``.``/``,`` as a boundary when it is NOT flanked by digits on both sides; ``;`` and
+# the coordinator ``and`` are always boundaries. Grouping/decimals are separately
+# normalised to Decimal by :func:`_numeric_tokens` before clause association, so the
+# comparison is on values, not surface form.
+_CLAUSE_SPLIT_RE = re.compile(r"(?<!\d)[.,](?!\d)|[;]|\band\b", re.IGNORECASE)
 
 
 def _fiscal_periods(text: str) -> set[str]:

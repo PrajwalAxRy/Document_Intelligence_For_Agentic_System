@@ -597,6 +597,108 @@ def test_summarization_numeric_normalization_decimal_equal(
     assert not exec_summary.dropped_claims
 
 
+# ── Finding 1 (regression): grouped/decimal figures must not be shredded ──────
+
+
+def _grouped_figure_store(source_text: str) -> HierarchicalSummaryStore:
+    store = HierarchicalSummaryStore(doc_version="v1")
+    store.summaries["node-fin"] = Summary(
+        summary_id="chap-fin",
+        doc_version="v1",
+        level=SummaryLevel.chapter,
+        node_id="node-fin",
+        title="Financial Information",
+        text="Financials.",
+        cited_claims=[CitedClaim(text=source_text, page=42, section="Financials")],
+        source_node_ids=["node-fin"],
+    )
+    return store
+
+
+@pytest.mark.parametrize(
+    ("source_text", "composed_text"),
+    [
+        # Western thousands grouping: "1,200" must not split into "1" and "200".
+        ("Total offer size was 1,200 crore.", "Total offer size was 1200 crore."),
+        # Decimal: "12.5" must not split into "12" and "5".
+        ("Margin was 12.5 percent.", "Margin was 12.5 percent."),
+        # Indian grouping: "1,20,000" must not split into "1"/"20"/"000".
+        ("Issued 1,20,000 equity shares.", "Issued 120000 equity shares."),
+    ],
+)
+def test_summarization_grouped_or_decimal_faithful_claim_survives(
+    monkeypatch: pytest.MonkeyPatch, source_text: str, composed_text: str
+) -> None:
+    """CRITICAL regression (finding 1): a FAITHFUL claim whose figure uses thousands
+    grouping or a decimal point must SURVIVE. The old clause splitter split on the
+    ``.``/``,`` inside the number, so no clause contained the whole figure and the
+    faithful claim was wrongly dropped. Decimal-normalised comparison also treats the
+    grouped source and the ungrouped composed value as equal."""
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Financials.",
+                "cited_claims": [
+                    {"text": composed_text, "page": 42, "section": "Financials"},
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(_grouped_figure_store(source_text))
+    assert composed_text in {c.text for c in exec_summary.cited_claims}
+    assert not exec_summary.dropped_claims
+
+
+def test_summarization_metric_swap_on_grouped_figure_still_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (finding 1): the fix must NOT weaken the metric-swap gate. Source is
+    ONE claim bundling two metrics that share a GROUPED figure; a swap onto the same
+    decimal/grouped figure must still DROP. Source: 'Revenue was 1,200 crore and
+    profit was 200 crore.'; composed 'Profit was 1,200 crore.' — 1,200 belongs to
+    revenue, not profit, so it is dropped even though the number is faithfully
+    formatted."""
+    store = _grouped_figure_store("Revenue was 1,200 crore and profit was 200 crore.")
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Financials.",
+                "cited_claims": [
+                    {"text": "Profit was 1,200 crore.", "page": 42, "section": "Financials"},
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(store)
+    kept = {c.text for c in exec_summary.cited_claims}
+    dropped = {c.text for c in exec_summary.dropped_claims}
+    assert "Profit was 1,200 crore." not in kept
+    assert "Profit was 1,200 crore." in dropped
+
+
+def test_summarization_clause_split_preserves_grouped_and_decimal() -> None:
+    """Direct (finding 1): the clause splitter no longer breaks on a ``.``/``,`` that
+    sits between digits, while genuine sentence/coordination boundaries still split."""
+    assert summarizer._clauses("Total offer size was 1,200 crore") == [
+        "Total offer size was 1,200 crore"
+    ]
+    assert summarizer._clauses("Margin was 12.5 percent") == ["Margin was 12.5 percent"]
+    assert summarizer._clauses("Issued 1,20,000 equity shares") == ["Issued 1,20,000 equity shares"]
+    # Coordination and sentence boundaries still segment.
+    assert summarizer._clauses("Revenue was 120 crore and profit was 20 crore") == [
+        "Revenue was 120 crore",
+        "profit was 20 crore",
+    ]
+
+
 def test_summarization_numeric_tokens_are_decimals() -> None:
     """Direct: the summarizer's numeric extraction yields Decimals with Western and
     Indian thousands grouping normalized (120 == 120.0, 1,20,000 == 120000)."""
