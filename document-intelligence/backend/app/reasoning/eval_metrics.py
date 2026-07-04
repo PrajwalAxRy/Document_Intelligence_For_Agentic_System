@@ -123,16 +123,38 @@ _STOPWORDS = frozenset(
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:[.,][0-9]+)?%?", re.IGNORECASE)
 
-# A numeric literal: an integer/decimal optionally followed by % (e.g. "54",
-# "63.75", "23.75%", "1,024"). Used to harden faithfulness: every number the
-# answer asserts must be supported by the evidence, or faithfulness is penalised
-# — a bag-of-tokens overlap alone lets a wrong-relationship number ("15.5%" vs a
-# supported "13.75%") score deceptively high.
+# A numeric literal: an integer/decimal optionally carrying a short UNIT suffix
+# (e.g. "54", "63.75", "23.75%", "1,024", "768d", "1024d", "40pp", "12bps",
+# "₹40cr", "3.5x", "$5m"). Used to harden faithfulness and drive the per-item
+# generation gate: every FIGURE the answer asserts must be supported by the
+# evidence, or the check fails — a bag-of-tokens overlap alone lets a
+# wrong-relationship number ("15.5%" vs a supported "13.75%") score deceptively
+# high, and a unit-suffixed figure ("768d") that escapes extraction entirely lets
+# a corrupted dimension ("9999d") pass invisibly.
 #
-# The negative look-around excludes numbers embedded in identifiers / model names
-# (e.g. the "2" in "finance-2", the "3" in "text-embedding-3-small") — those are
-# NOT numeric CLAIMS and must not be treated as facts to reconcile.
-_NUMERIC_RE = re.compile(r"(?<![A-Za-z0-9\-])\d[\d,]*(?:\.\d+)?%?(?![A-Za-z0-9\-])")
+# Two distinct concerns are separated:
+#   * Identifier / model-name digits (the "2" in "finance-2", the "3" in
+#     "text-embedding-3-small") are NOT numeric claims and must never be extracted.
+#     The leading look-behind ``(?<![A-Za-z0-9\-])`` drops any digit that is
+#     preceded by a letter, digit, or hyphen — which covers hyphenated model names
+#     ("text-embedding-3", "voyage-finance-2") because their digit follows a "-".
+#   * Unit-suffixed FIGURES ("768d", "40pp", "12bps", "40%", "3.5x") ARE claims.
+#     We capture the value together with a recognised short unit token so the
+#     figure is extracted (and the unit is preserved, keeping "40" != "40pp" and
+#     "54" != "54%" as distinct financial claims).
+#
+# The unit alternatives are ordered longest-first so "bps" is not truncated to "b".
+# After an optional unit the trailing look-ahead ``(?![A-Za-z0-9])`` still rejects
+# a digit that runs into a longer identifier token (e.g. the "3" in
+# "text-embedding-3small" or a stray "40xyz").
+_NUMERIC_UNITS = ("bps", "pp", "cr", "bn", "mn", "d", "k", "m", "b", "x", "%")
+_UNIT_ALT = "|".join(re.escape(u) for u in _NUMERIC_UNITS)
+# An OPTIONAL single space is allowed before the unit so financial text that spaces
+# its percent sign ("54 %") extracts the same figure as "54%" — otherwise the
+# gate's strict %-distinction would false-positive on spaced-percent evidence.
+_NUMERIC_RE = re.compile(
+    rf"(?<![A-Za-z0-9\-])\d[\d,]*(?:\.\d+)?(?: ?(?:{_UNIT_ALT}))?(?![A-Za-z0-9])"
+)
 
 
 def _tokens(text: str | None) -> list[str]:
@@ -147,22 +169,38 @@ def _token_set(text: str | None) -> set[str]:
     return set(_tokens(text))
 
 
-def _numbers(text: str | None) -> set[str]:
-    """Normalised numeric literals in ``text`` (e.g. ``{"54", "63.75", "40%"}``).
+def _split_unit(literal: str) -> tuple[str, str]:
+    """Split a matched literal into its numeric core and its (possibly empty) unit.
 
-    Thousands separators are stripped so ``1,024`` matches ``1024``. The trailing
-    ``%`` is preserved because "40" and "40%" are different financial claims.
+    e.g. ``"768d" -> ("768", "d")``, ``"40%" -> ("40", "%")``, ``"54" -> ("54", "")``.
+    Thousands separators and a stray trailing ``.`` are stripped from the core.
+    """
+    unit = ""
+    for u in _NUMERIC_UNITS:  # longest-first: "bps" before "b"
+        if literal.endswith(u):
+            unit = u
+            literal = literal[: -len(u)]
+            break
+    core = literal.replace(",", "").strip().rstrip(".")
+    return core, unit
+
+
+def _numbers(text: str | None) -> set[str]:
+    """Normalised numeric literals in ``text`` (e.g. ``{"54", "63.75", "40%", "768d"}``).
+
+    Thousands separators are stripped so ``1,024`` matches ``1024``. Any recognised
+    unit suffix is preserved because "40" and "40%" (and "768" vs "768d") are
+    different financial claims. Digits embedded in identifiers / hyphenated model
+    names (``text-embedding-3``) are excluded by :data:`_NUMERIC_RE`.
     """
     if not text:
         return set()
     out: set[str] = set()
     for m in _NUMERIC_RE.findall(text):
-        pct = m.endswith("%")
-        core = m[:-1] if pct else m
-        core = core.replace(",", "").rstrip(".")
+        core, unit = _split_unit(m)
         if not core or core == ".":
             continue
-        out.add(core + ("%" if pct else ""))
+        out.add(core + unit)
     return out
 
 
@@ -182,14 +220,74 @@ def _numeric_fidelity(answer: str | None, support_text: str) -> float | None:
     if not sup_nums:
         return 0.0
 
-    def _supported(n: str) -> bool:
-        if n in sup_nums:
-            return True
-        # Match across the %-boundary: "40" ~ "40%" and vice versa.
-        bare = n[:-1] if n.endswith("%") else n
-        return bare in sup_nums or (bare + "%") in sup_nums
+    return sum(
+        1 for n in ans_nums if _figure_supported(n, sup_nums, allow_pct_boundary=True)
+    ) / len(ans_nums)
 
-    return sum(1 for n in ans_nums if _supported(n)) / len(ans_nums)
+
+def _figure_supported(figure: str, evidence: set[str], *, allow_pct_boundary: bool) -> bool:
+    """Is a single normalised figure supported by an evidence set of figures?
+
+    An exact match always counts. Unit-suffixed figures (``768d``, ``40pp``) must
+    match their unit exactly — ``768d`` is NOT satisfied by a bare ``768``, so a
+    corrupted dimension is caught.
+
+    ``allow_pct_boundary`` controls the ONE deliberate tolerance: whether a bare
+    number and its percentage are treated as the same claim (``40`` ~ ``40%``).
+    The *scorer* faithfulness metric uses ``True`` (a faithful answer that drops or
+    keeps the ``%`` is not falsely penalised). The per-item *generation gate* uses
+    ``False`` so that a candidate "54" where the gold/context says "54%" does NOT
+    silently pass as the same financial figure (finding 3).
+    """
+    if figure in evidence:
+        return True
+    if not allow_pct_boundary:
+        return False
+    # Cross the %-boundary only: "40" ~ "40%". Other units never cross to bare.
+    if figure.endswith("%"):
+        return figure[:-1] in evidence
+    return (figure + "%") in evidence
+
+
+def numeric_fidelity_two_way(
+    expected_answer: str | None,
+    candidate_answer: str | None,
+    context: str | None = None,
+) -> tuple[bool, set[str], set[str]]:
+    """Bidirectional per-item numeric reconciliation for the generation gate.
+
+    Returns ``(ok, missing_gold, fabricated)`` where:
+
+      * ``missing_gold`` — figures asserted by the GOLD ``expected_answer`` that the
+        candidate failed to reproduce (a dropped/substituted gold figure). This is
+        the expected⊆candidate direction (the original teeth).
+      * ``fabricated`` — figures the CANDIDATE asserts that appear NOWHERE in the
+        gold ``expected_answer`` nor the item's recorded ``context`` (a fabricated
+        EXTRA figure — e.g. an invented "300% better than random"). This is the
+        candidate→evidence direction that was previously missing.
+
+    ``ok`` is ``True`` iff both sets are empty. Percentage-boundary tolerance is
+    DISABLED here (finding 3): a bare candidate "54" does not satisfy a gold "54%"
+    and vice versa, because for a financial tool a percentage and a bare number are
+    different claims. Unit-suffixed figures ("768d") must match their unit exactly,
+    so corrupting "768d" -> "111d" is caught in whichever direction it breaks.
+
+    Both figure directions use exact-figure membership (no boundary tolerance), so
+    the caller does not need context to be complete — a candidate figure is allowed
+    if it is in gold OR in the recorded excerpt for that item.
+    """
+    gold = _numbers(expected_answer)
+    cand = _numbers(candidate_answer)
+    ctx = _numbers(context)
+
+    # Direction 1: every gold figure must be reproduced exactly by the candidate.
+    missing_gold = {g for g in gold if not _figure_supported(g, cand, allow_pct_boundary=False)}
+
+    # Direction 2: every candidate figure must be grounded in gold-or-context.
+    allowed = gold | ctx
+    fabricated = {c for c in cand if not _figure_supported(c, allowed, allow_pct_boundary=False)}
+
+    return (not missing_gold and not fabricated), missing_gold, fabricated
 
 
 def _overlap_f1(pred: str | None, ref: str | None) -> float:

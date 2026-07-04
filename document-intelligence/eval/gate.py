@@ -79,21 +79,39 @@ _GATED_METRICS = ("recall_at_k", "precision_at_k", "mrr_at_k")
 # NOT live generation-quality measures. not_in_doc is scored on correct abstention
 # (all three collapse to 1.0 iff abstained).
 GENERATION_FLOORS: dict[str, dict[str, float]] = {
-    "factual": {"faithfulness": 0.45, "answer_relevance": 0.85, "citation_correctness": 0.90},
-    "table": {"faithfulness": 0.50, "answer_relevance": 0.85, "citation_correctness": 0.90},
-    "synthesis": {"faithfulness": 0.20, "answer_relevance": 0.85, "citation_correctness": 0.85},
-    "not_in_doc": {"faithfulness": 0.90, "answer_relevance": 0.90, "citation_correctness": 0.90},
+    "factual": {
+        "faithfulness": 0.45,
+        "answer_relevance": 0.85,
+        "citation_correctness": 0.90,
+    },
+    "table": {
+        "faithfulness": 0.50,
+        "answer_relevance": 0.85,
+        "citation_correctness": 0.90,
+    },
+    "synthesis": {
+        "faithfulness": 0.20,
+        "answer_relevance": 0.85,
+        "citation_correctness": 0.85,
+    },
+    "not_in_doc": {
+        "faithfulness": 0.90,
+        "answer_relevance": 0.90,
+        "citation_correctness": 0.90,
+    },
 }
 
 _GATED_GEN_METRICS = ("faithfulness", "answer_relevance", "citation_correctness")
 
 # Per-item numeric-fidelity: independent of the slice-average faithfulness floor,
-# EVERY answerable golden item whose EXPECTED answer asserts a financial figure must
-# have that exact figure reproduced by the recorded/candidate answer. This is the
-# gate's real teeth: a single corrupted number in a single item fails the build even
-# though the per-slice faithfulness AVERAGE would barely move (numeric error diluted
-# across the slice). Percentage-boundary matching ("40" ~ "40 %") is honoured so a
-# faithful answer that drops/keeps the "%" is not falsely failed.
+# EVERY answerable golden item is reconciled BOTH ways — every gold figure must be
+# reproduced by the candidate (dropped/substituted figure fails) AND every figure
+# the candidate asserts must appear in the gold answer or the item's context
+# (fabricated EXTRA figure fails). This is the gate's real teeth: a single wrong or
+# invented number in a single item fails the build even though the per-slice
+# faithfulness AVERAGE would barely move (numeric error diluted across the slice).
+# Comparison is exact and unit-aware (no "%" boundary tolerance on the gate side —
+# a bare "54" does not satisfy a gold "54%"); see numeric_fidelity_two_way.
 _NUMERIC_FIDELITY_FLOOR = 1.0
 
 
@@ -152,7 +170,14 @@ def _check_metric(
     if actual is None:
         if baseline is None and floor is None:
             return MetricCheck(
-                slice_name, metric, actual, baseline, floor, tolerance, True, "not gated"
+                slice_name,
+                metric,
+                actual,
+                baseline,
+                floor,
+                tolerance,
+                True,
+                "not gated",
             )
         return MetricCheck(
             slice_name,
@@ -224,7 +249,9 @@ def evaluate_gate(report: EvalReport, baseline: dict | None = None) -> GateResul
     # Overall checks (baseline only; floors are per-slice by design).
     for metric in _GATED_METRICS:
         actual = getattr(report.retrieval, metric)
-        check = _check_metric("OVERALL", metric, actual, base_overall.get(metric), None, tolerance)
+        check = _check_metric(
+            "OVERALL", metric, actual, base_overall.get(metric), None, tolerance
+        )
         result.checks.append(check)
         if not check.passed:
             result.passed = False
@@ -281,75 +308,103 @@ def score_recorded_generation(
     return out
 
 
-def check_numeric_fidelity_per_item(golden: GoldenSet, fixture: dict) -> list[MetricCheck]:
-    """Per-ITEM numeric-fidelity check — the gate's teeth against a single wrong figure.
+def check_numeric_fidelity_per_item(
+    golden: GoldenSet, fixture: dict
+) -> list[MetricCheck]:
+    """Per-ITEM numeric-fidelity check — the gate's teeth, in BOTH directions.
 
-    For every answerable golden item whose EXPECTED answer contains a numeric literal,
-    the recorded/candidate ``predicted_answer`` must reproduce EVERY one of those
-    figures exactly (matching across the ``%`` boundary). Unlike the slice-average
-    faithfulness floor, this is charged per item, so corrupting a single financial
-    figure in a single answer fails the gate instead of being diluted across the
-    slice. Abstaining on an answerable numeric item is also a failure (nothing to
-    reconcile → 0.0). Items whose expected answer asserts no number are not checked.
+    For every answerable golden item that asserts any figure (in its gold
+    ``expected_answer`` and/or its recorded ``predicted_answer``), the recorded
+    candidate answer must be numerically reconciled with the gold both ways:
+
+      * **expected ⊆ candidate** — every figure the GOLD answer asserts must be
+        reproduced exactly by the candidate. Catches a DROPPED or SUBSTITUTED gold
+        figure (e.g. "54%" silently changed to "55%").
+      * **candidate ⊆ (expected ∪ context)** — every figure the CANDIDATE asserts
+        must appear in the gold answer or the item's recorded context/excerpt.
+        Catches a FABRICATED EXTRA figure the evidence never supports (e.g.
+        "54% ... which is 300% better than random" — the invented "300%").
+
+    Both directions compare figures exactly (unit-aware, no ``%`` boundary
+    tolerance — finding 3): a bare candidate "54" does NOT satisfy a gold "54%",
+    and a unit-suffixed figure ("768d") must match its unit exactly, so corrupting
+    "768d" -> "111d" fails. Unlike the slice-average faithfulness floor this is
+    charged per item, so a single wrong/fabricated figure in a single answer fails
+    the gate rather than being diluted across the slice. Abstaining on an item that
+    carries a gold figure is a failure (the gold figure is un-reproduced).
 
     Returns one :class:`MetricCheck` per checked item (``metric="numeric_fidelity"``,
     ``slice_name`` == the item id) so a failure is attributable to the exact item.
     """
-    from app.reasoning.eval_metrics import _numbers, _numeric_fidelity  # hermetic helpers
+    from app.reasoning.eval_metrics import (
+        _numbers,
+        numeric_fidelity_two_way,
+    )  # hermetic helpers
 
     by_id = {i.id: i for i in golden.items}
     rec_by_id = {r["item_id"]: r for r in fixture.get("records", [])}
 
     checks: list[MetricCheck] = []
     for item_id, item in by_id.items():
-        # not_in_doc / non-answerable items carry no expected figure to reconcile.
+        # not_in_doc / non-answerable items carry no expected figure to reconcile;
+        # correct abstention is scored by the per-slice floor path instead.
         if item.category.value == "not_in_doc":
             continue
-        expected_nums = _numbers(item.expected_answer)
-        if not expected_nums:
-            continue  # no numeric claim in the gold answer → nothing to enforce
 
         rec = rec_by_id.get(item_id)
         candidate = (rec or {}).get("predicted_answer")
         abstained = bool((rec or {}).get("abstained"))
+        context = " ".join(rec.get("context") or []) if rec else ""
 
-        # The candidate must reproduce every gold figure. Reuse the same numeric
-        # matcher the faithfulness hardening uses, but score the CANDIDATE ANSWER
-        # against the EXPECTED ANSWER's figures (not against the excerpt), so a
-        # fabricated/corrupted figure in the answer is caught directly.
+        expected_nums = _numbers(item.expected_answer)
+        candidate_nums = set() if abstained else _numbers(candidate)
+        # Nothing to enforce only when NEITHER side asserts a figure.
+        if not expected_nums and not candidate_nums:
+            continue
+
+        # Abstaining on an item whose gold answer asserts a figure fails outright:
+        # the gold figure is not reproduced (there is nothing to reconcile).
         if abstained or not candidate:
-            fidelity: float | None = 0.0
+            ok = not expected_nums  # only ok if there was no gold figure to drop
+            missing_gold = expected_nums
+            fabricated: set[str] = set()
         else:
-            fidelity = _numeric_fidelity(item.expected_answer, candidate)
-            # _numeric_fidelity returns None only when expected has no numbers, which
-            # we already excluded above; guard defensively anyway.
-            if fidelity is None:  # pragma: no cover - excluded by the guard above
-                continue
+            ok, missing_gold, fabricated = numeric_fidelity_two_way(
+                item.expected_answer, candidate, context or None
+            )
 
-        passed = fidelity >= _NUMERIC_FIDELITY_FLOOR
         reason = ""
-        if not passed:
+        if not ok:
+            parts: list[str] = []
             if abstained or not candidate:
-                reason = "answerable numeric item abstained/empty"
-            else:
-                missing = sorted(expected_nums - _numbers(candidate))
-                reason = f"expected figure(s) {missing} not reproduced in answer"
+                parts.append("answerable numeric item abstained/empty")
+            if missing_gold:
+                parts.append(
+                    f"gold figure(s) {sorted(missing_gold)} not reproduced in answer"
+                )
+            if fabricated:
+                parts.append(
+                    f"fabricated figure(s) {sorted(fabricated)} not in gold answer or context"
+                )
+            reason = "; ".join(parts)
         checks.append(
             MetricCheck(
                 slice_name=item_id,
                 metric="numeric_fidelity",
-                actual=round(fidelity, 4),
+                actual=1.0 if ok else 0.0,
                 baseline=None,
                 floor=_NUMERIC_FIDELITY_FLOOR,
                 tolerance=0.0,
-                passed=passed,
+                passed=ok,
                 reason=reason,
             )
         )
     return checks
 
 
-def evaluate_generation_gate(golden: GoldenSet, fixture: dict | None = None) -> GateResult:
+def evaluate_generation_gate(
+    golden: GoldenSet, fixture: dict | None = None
+) -> GateResult:
     """Hermetic generation gate over recorded outputs (M6.3, option a).
 
     Two independent signals, both hermetic (deterministic scorer, no LLM):

@@ -31,8 +31,10 @@ from app.models.eval import (
 from app.reasoning.eval_metrics import (
     DeterministicScorer,
     RagasScorer,
+    _numbers,
     attribute_failure,
     get_scorer,
+    numeric_fidelity_two_way,
     retrieval_hit,
     score_item,
 )
@@ -137,6 +139,41 @@ def test_wrong_number_is_caught_by_numeric_fidelity() -> None:
     gen_good = DeterministicScorer().score(
         item, good, retrieved_context=[item.source_spans[0].excerpt or ""]
     )
+    assert gen_good.faithfulness is not None and gen_good.faithfulness >= 0.8
+
+
+def test_unit_suffixed_wrong_number_lowers_faithfulness() -> None:
+    """A corrupted UNIT-SUFFIXED figure ("768d" -> "111d") must lower scorer
+    faithfulness. Previously such figures escaped extraction entirely, so
+    corrupting them was invisible to the numeric guard (finding 2)."""
+    item = GoldenItem(
+        id="syn-x",
+        question="Why does higher dimensionality matter?",
+        category=QuestionCategory.synthesis,
+        expected_answer="The 1024d Voyage model beat the 768d OpenAI model.",
+        source_spans=[
+            SourceSpan(
+                page=1,
+                section="Dims",
+                excerpt="the higher-dimensional Voyage (1024d) beat the OpenAI model (768d)",
+            )
+        ],
+    )
+    ctx = [item.source_spans[0].excerpt or ""]
+    bad = ItemResult(
+        item_id=item.id,
+        category=item.category,
+        predicted_answer="The 9999d Voyage model beat the 111d OpenAI model.",
+        retrieved_spans=[SourceSpan(page=1, section="Dims")],
+        cited_spans=[SourceSpan(page=1, section="Dims")],
+    )
+    gen_bad = DeterministicScorer().score(item, bad, retrieved_context=ctx)
+    assert gen_bad.faithfulness is not None and gen_bad.faithfulness < 0.5
+
+    good = bad.model_copy(
+        update={"predicted_answer": "The 1024d Voyage model beat the 768d OpenAI model."}
+    )
+    gen_good = DeterministicScorer().score(item, good, retrieved_context=ctx)
     assert gen_good.faithfulness is not None and gen_good.faithfulness >= 0.8
 
 
@@ -323,6 +360,85 @@ def test_golden_v02_not_in_doc_have_no_spans() -> None:
     for it in gs.items:
         if it.category == QuestionCategory.not_in_doc:
             assert it.source_spans == [], f"{it.id} should have empty spans"
+
+
+# ── Numeric extraction: unit-suffixed figures vs identifier digits ──────────────
+
+
+def test_unit_suffixed_figures_are_extracted() -> None:
+    """Unit-suffixed FIGURES must yield their numeric value (finding 2). Previously
+    the negative look-ahead swallowed them and they extracted to NOTHING."""
+    assert _numbers("768d") == {"768d"}
+    assert _numbers("1024d and 768d") == {"1024d", "768d"}
+    assert _numbers("40pp advantage") == {"40pp"}
+    assert _numbers("spread of 12bps") == {"12bps"}
+    assert _numbers("cost ₹40cr this year") == {"40cr"}
+    assert _numbers("a 3.5x multiple") == {"3.5x"}
+    assert _numbers("54% overall") == {"54%"}
+
+
+def test_identifier_digits_are_not_extracted() -> None:
+    """Digits embedded in identifiers / hyphenated model names are NOT numeric
+    claims and must never be extracted (no spurious "3" from text-embedding-3)."""
+    assert _numbers("text-embedding-3") == set()
+    assert _numbers("text-embedding-3-small") == set()
+    assert _numbers("voyage-finance-2") == set()
+    # gpt-4o-mini: the 4 follows a hyphen (identifier), so it is suppressed.
+    assert _numbers("model gpt-4o-mini") == set()
+
+
+def test_unit_and_bare_are_distinct_claims() -> None:
+    """ "768" and "768d", and "40" and "40%", are DIFFERENT financial claims."""
+    assert _numbers("768") == {"768"}
+    assert _numbers("768d") == {"768d"}
+    assert _numbers("768") != _numbers("768d")
+    assert _numbers("40") != _numbers("40%")
+
+
+def test_two_way_catches_corrupted_unit_suffixed_figure() -> None:
+    """Corrupting a unit-suffixed figure in the candidate FAILS the two-way check
+    (finding 2): gold "1024d ... 768d" vs candidate "9999d ... 111d"."""
+    gold = "The Voyage model (1024d) beat the OpenAI model (768d)."
+    good = "The Voyage model (1024d) beat the OpenAI model (768d)."
+    corrupt = "The Voyage model (9999d) beat the OpenAI model (111d)."
+
+    ok_good, missing_good, fab_good = numeric_fidelity_two_way(gold, good)
+    assert ok_good and not missing_good and not fab_good
+
+    ok_bad, missing_bad, fab_bad = numeric_fidelity_two_way(gold, corrupt)
+    assert not ok_bad
+    # 1024d/768d dropped AND 9999d/111d fabricated.
+    assert missing_bad == {"1024d", "768d"}
+    assert fab_bad == {"9999d", "111d"}
+
+
+def test_two_way_catches_fabricated_extra_number() -> None:
+    """A FABRICATED extra figure (present nowhere in gold or context) FAILS even
+    though every gold figure is reproduced (finding 1)."""
+    gold = "54% overall accuracy."
+    candidate = "54% overall accuracy, which is 300% better than random."
+    ok, missing, fabricated = numeric_fidelity_two_way(gold, candidate, context=None)
+    assert not ok
+    assert not missing  # gold's 54% IS reproduced
+    assert fabricated == {"300%"}  # the invented figure is caught
+
+
+def test_two_way_allows_candidate_figure_grounded_in_context() -> None:
+    """A candidate figure absent from gold but present in the item's context is
+    allowed (it is grounded evidence, not a fabrication)."""
+    gold = "The specialized model won."
+    candidate = "The specialized model won by 23.75%."
+    ctx = "the specialized model showed 23.75 % higher accuracy"
+    ok, missing, fabricated = numeric_fidelity_two_way(gold, candidate, context=ctx)
+    assert ok, (missing, fabricated)
+
+
+def test_two_way_bare_number_does_not_satisfy_percentage_gold() -> None:
+    """Finding 3: a bare candidate "54" does NOT reconcile with a gold "54%"."""
+    ok, missing, fabricated = numeric_fidelity_two_way("54% accuracy", "54 accuracy")
+    assert not ok
+    assert "54%" in missing
+    assert "54" in fabricated
 
 
 # ── Retrieval metric passthrough on aggregation ─────────────────────────────────

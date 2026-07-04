@@ -270,6 +270,44 @@ class TestGenerationGate:
         failed = [c for c in checks if not c.passed]
         assert not failed, f"baseline numeric fidelity should be clean, got: {failed}"
 
+    def test_generation_gate_bites_on_fabricated_extra_number(self, golden) -> None:  # type: ignore[no-untyped-def]
+        """FINDING 1: a FABRICATED extra figure must FAIL the gate even though every
+        gold figure is still reproduced. Previously the check was one-directional
+        (expected ⊆ candidate) so an invented number was invisible.
+
+        We change fact-003 to "54% overall accuracy, which is 300% better than
+        random." — the gold "54%" is intact, but "300%" is fabricated.
+        """
+        fixture = copy.deepcopy(gate_mod.load_recorded_generation())
+        target = next(r for r in fixture["records"] if r["item_id"] == "fact-003")
+        target["predicted_answer"] = "54% overall accuracy, which is 300% better than random."
+
+        result = gate_mod.evaluate_generation_gate(golden, fixture)
+        assert not result.passed, gate_mod.format_gate_table(result)
+        numeric_failures = [c for c in result.failures if c.metric == "numeric_fidelity"]
+        assert numeric_failures, "expected a per-item numeric_fidelity failure"
+        assert {c.slice_name for c in numeric_failures} == {"fact-003"}
+        assert "300%" in numeric_failures[0].reason
+
+    def test_generation_gate_bites_on_unit_suffixed_corruption(self, golden) -> None:  # type: ignore[no-untyped-def]
+        """FINDING 2: corrupting a UNIT-SUFFIXED figure must FAIL the gate.
+        synthesis-008's gold answer asserts "1024d ... 768d"; previously these
+        figures escaped numeric extraction entirely so corrupting them to
+        "9999d ... 111d" PASSED. It must now fail with a per-item numeric failure.
+        """
+        fixture = copy.deepcopy(gate_mod.load_recorded_generation())
+        target = next(r for r in fixture["records"] if r["item_id"] == "synthesis-008")
+        assert "1024d" in (target["predicted_answer"] or "")
+        assert "768d" in (target["predicted_answer"] or "")
+        target["predicted_answer"] = (
+            target["predicted_answer"].replace("1024d", "9999d").replace("768d", "111d")
+        )
+
+        result = gate_mod.evaluate_generation_gate(golden, fixture)
+        assert not result.passed, gate_mod.format_gate_table(result)
+        numeric_failures = [c for c in result.failures if c.metric == "numeric_fidelity"]
+        assert {c.slice_name for c in numeric_failures} == {"synthesis-008"}
+
     def test_generation_gate_bites_on_all_digits_corrupted(self, golden) -> None:  # type: ignore[no-untyped-def]
         """Coarser case retained: corrupting EVERY digit must also fail (belt and
         braces alongside the single-number case above)."""

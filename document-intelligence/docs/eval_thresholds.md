@@ -79,14 +79,39 @@ measure. It scores a committed **recorded reference-output fixture**
 (`eval/fixtures/recorded_generation_v0.2.json`) with the deterministic scorer. It
 has two signals:
 
-**1. Per-item numeric fidelity — the teeth.** For every answerable golden item
-whose gold `expected_answer` asserts a financial figure, the recorded answer must
-reproduce **every one of those figures exactly** (matching across the `%`
-boundary, e.g. `40` ~ `40 %`). This is charged **per item**, so a **single
-corrupted number in a single item fails the build** — independent of any slice
-average, which would otherwise dilute one wrong figure across the slice. See
-`gate.check_numeric_fidelity_per_item` and
-`test_generation_gate_bites_on_single_corrupted_number`.
+**1. Per-item numeric fidelity — the teeth (bidirectional).** For every answerable
+golden item that asserts any figure, the recorded answer is reconciled with the
+gold **both ways**, charged **per item** (so a single wrong/invented figure in a
+single item fails the build, independent of the diluting slice average):
+
+- **expected ⊆ candidate** — every figure the gold `expected_answer` asserts must
+  be reproduced by the candidate. Catches a **dropped** or **substituted** gold
+  figure (e.g. `54%` silently changed to `55%`).
+- **candidate ⊆ (expected ∪ context)** — every figure the candidate asserts must
+  appear in the gold answer or the item's recorded context/excerpt. Catches a
+  **fabricated EXTRA** figure the evidence never supports (e.g. `54% ... which is
+  300% better than random` — the invented `300%`).
+
+Comparison is **exact and unit-aware**. What this concretely catches:
+
+| Corruption | Caught? |
+|---|---|
+| Bare-figure substitution (`54%` → `55%`) | yes (both directions) |
+| Dropped gold figure (`54%` omitted) | yes (expected ⊆ candidate) |
+| Fabricated extra figure (`300%` invented) | yes (candidate ⊆ evidence) |
+| Unit-suffixed corruption (`768d` → `111d`, `40pp` → `9pp`) | yes (units are extracted and matched exactly) |
+| Bare vs percent (candidate `54` vs gold `54%`) | yes (a bare number is not the same claim as a percentage) |
+
+What it does **NOT** catch: a wrong *word/relationship* with correct figures (e.g.
+"higher" ↔ "lower" while the numbers are right) is out of scope for the numeric
+check; and, as below, this is a hermetic fixture check, not a live-generation-
+quality measure. A `%` written with a space in evidence (`54 %`) is treated as the
+same figure as `54%` (the space is absorbed), so spaced-percent evidence is not a
+false positive. See `gate.check_numeric_fidelity_per_item`,
+`app.reasoning.eval_metrics.numeric_fidelity_two_way`, and
+`test_generation_gate_bites_on_single_corrupted_number`,
+`test_generation_gate_bites_on_fabricated_extra_number`,
+`test_generation_gate_bites_on_unit_suffixed_corruption`.
 
 **2. Per-slice generation floors — the secondary signal.** The recorded fixture,
 scored deterministically and aggregated per slice, must clear each floor below.
@@ -125,10 +150,18 @@ That requires the live-LLM run below, which is **not built/enforced in CI**.
 gate check above, the deterministic faithfulness metric is *not* pure
 bag-of-tokens overlap: for any answer that asserts numbers, faithfulness is capped
 by **numeric fidelity** — the fraction of the answer's numeric literals present in
-the evidence (matching across the `%` boundary). A wrong-relationship figure that
-shares every other word with the evidence therefore scores LOW, not high. See
-`_numeric_fidelity` in `backend/app/reasoning/eval_metrics.py` and
-`test_wrong_number_is_caught_by_numeric_fidelity`.
+the evidence. Numeric extraction is **unit-aware**: unit-suffixed figures (`768d`,
+`40pp`, `12bps`, `₹40cr`, `3.5x`, `54%`) are extracted as figures, while digits
+embedded in identifiers / hyphenated model names (`text-embedding-3`,
+`voyage-finance-2`) are **not** treated as claims. The scorer-side check keeps the
+`%` boundary tolerant (`40` ~ `40 %`) so a faithful answer that drops/keeps the
+`%` is not penalised; the stricter `%`-distinguishing comparison is applied only on
+the per-item **gate** side. A wrong-relationship or corrupted figure (bare or
+unit-suffixed) that shares every other word with the evidence therefore scores
+LOW, not high. See `_numeric_fidelity` / `_numbers` in
+`backend/app/reasoning/eval_metrics.py` and
+`test_wrong_number_is_caught_by_numeric_fidelity`,
+`test_unit_suffixed_wrong_number_lowers_faithfulness`.
 
 ### Live-LLM generation eval (NOT built — manual/nightly, requires a key)
 
@@ -178,7 +211,8 @@ deterministic scorer, comparing each per-slice + overall metric against:
 
 **B. Generation gate** — scores the recorded reference-output fixture
 (`eval/fixtures/recorded_generation_v0.2.json`) with the deterministic scorer.
-It (i) runs a **per-item numeric-fidelity** check — a single corrupted financial
+It (i) runs a **bidirectional per-item numeric-fidelity** check — a single
+dropped, substituted, fabricated-extra, or corrupted unit-suffixed financial
 figure in a single item fails the gate — and (ii) floor-checks each per-slice
 generation metric against `gate.GENERATION_FLOORS` (the "Generation gate" table
 above). Hermetic — no live LLM. As noted above, per-slice `answer_relevance` /
@@ -191,8 +225,9 @@ The gate logic lives in `eval/gate.py` and is shared verbatim by both the CLI
 suite additionally includes **seeded-regression proofs** that assert the gates
 actually bite: a wrong-content (nonempty-but-wrong-page) retriever and an
 empty-output retriever both FAIL the retrieval gate; a dropped-citation fixture,
-a SINGLE-number corruption in a single item (per-item numeric-fidelity teeth), and
-an all-digits corruption all FAIL the generation gate.
+a SINGLE-number corruption in a single item (per-item numeric-fidelity teeth), a
+FABRICATED-EXTRA number, a corrupted UNIT-SUFFIXED figure, and an all-digits
+corruption all FAIL the generation gate.
 
 The CI workflow (repo-root `.github/workflows/ci.yml`, `lint-and-test` job)
 invokes the gate as an `Eval regression gate` step after the test step; a breach
