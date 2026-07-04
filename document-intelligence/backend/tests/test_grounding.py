@@ -388,6 +388,93 @@ def test_grounding_calc_reference_all_numbers_accounted_survives(
     assert calc_cites and calc_cites[0].chunk_id == "calc-0"
 
 
+# ── Judge-not-trusted-on-numbers (batch-H finding 2) ──────────────────────────
+
+
+def test_grounding_judge_yes_but_number_absent_from_span_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The weakest-link fix: a lenient judge says YES to a claim whose asserted
+    number the cited span never states. The deterministic numeric gate (applied
+    REGARDLESS of the judge) drops it: 999 is neither in the span (100) nor
+    calc-backed."""
+    _mock_complete(monkeypatch, "YES\n0.95")  # lenient judge vouches for the prose
+    results = [_result("chunk-1", "Revenue was 100 crore in FY23.")]
+    ga = grounding.ground_answer("Revenue was 999 crore. [chunk-1]", results)
+
+    assert ga.abstained is True  # only claim dropped → nothing grounded
+    assert not ga.claims
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+def test_grounding_judge_yes_and_number_present_in_span_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion: judge YES AND the asserted number is present verbatim in the cited
+    span → survives. The numeric gate is not refusing all numbers, only fabricated
+    ones."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "Revenue was 100 crore in FY23.")]
+    ga = grounding.ground_answer("Revenue was 100 crore. [chunk-1]", results)
+
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+    assert ga.claims[0].verdict == SupportVerdict.supported
+
+
+def test_grounding_judge_yes_calc_backed_number_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A judge-YES claim whose number is NOT in the span but IS the value of a
+    referenced calc still survives — calc-backed numbers remain admissible under the
+    deterministic gate."""
+    from decimal import Decimal
+
+    from app.models.numeric import CalcResult, Operation
+
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "Revenue was 120 crore in FY23 and 100 crore in FY22.")]
+    calc = CalcResult(
+        operation=Operation.expression,
+        value=Decimal("20"),
+        expression="(120-100)/100*100",
+        unit="%",
+    )
+    ga = grounding.ground_answer(
+        "Revenue grew 20% year over year. [chunk-1] [calc-0]",
+        results,
+        calc_results=[calc],
+    )
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+    calc_cites = [c for c in ga.claims[0].citations if c.source_class == SourceClass.calculation]
+    assert calc_cites and calc_cites[0].chunk_id == "calc-0"
+
+
+def test_grounding_judge_yes_fiscal_year_digit_not_a_free_number(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 3: a fabricated '23' must NOT ride along on an 'FY23' mention. The
+    span says FY23 (a period) but not the figure 23; even with judge YES the claim
+    'Revenue was 23 crore. [chunk-1]' is dropped because 23 is not an asserted
+    figure in the span."""
+    _mock_complete(monkeypatch, "YES\n0.95")
+    results = [_result("chunk-1", "Revenue was 120 crore in FY23.")]
+    ga = grounding.ground_answer("Revenue was 23 crore. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+def test_grounding_numeric_tokens_ignore_fiscal_year() -> None:
+    """Direct (finding 3): FY tokens contribute no digits to the literal set."""
+    from decimal import Decimal
+
+    assert grounding._numeric_tokens("Revenue was 120 crore in FY23.") == {Decimal("120")}
+    assert grounding._numeric_tokens("Compared FY2023 to FY22.") == set()
+
+
 # ── Support-response parsing edge cases ───────────────────────────────────────
 
 

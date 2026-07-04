@@ -175,7 +175,11 @@ def test_agent_numeric_uses_calculator(monkeypatch: pytest.MonkeyPatch, ctx: Too
             "arguments": {"expression": "(120-100)/100*100", "unit": "%"},
             "raw": None,
         },
-        "Revenue grew 20% year over year. [chunk-2]",
+        # The computed 20% is NOT stated verbatim in chunk-2 (it states 120 and 100
+        # crore), so the claim must cite the calc that produced it via [calc-0] — the
+        # numeric-fidelity gate (batch-H finding 2) no longer trusts a judge YES to
+        # admit a figure absent from the span and uncited to a calc.
+        "Revenue grew 20% year over year. [chunk-2] [calc-0]",
     ]
     _script_tool_call(monkeypatch, script)
     _always_support(monkeypatch, supported=True)

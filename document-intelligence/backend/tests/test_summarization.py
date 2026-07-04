@@ -304,9 +304,13 @@ def _metric_swap_store() -> HierarchicalSummaryStore:
 
 def test_summarization_metric_swap_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
     """A composed claim 'Profit was 120 crore' must be DROPPED: the figure 120
-    belongs to revenue, not profit. A subset test ({120} ⊆ {120,20}) would wrongly
-    pass it; the anchor-token requirement (the number must co-occur with its label
-    in ONE source claim) closes the hole."""
+    belongs to revenue, not profit. This fixture uses TWO SEPARATE atomic source
+    claims (revenue / profit), which the old whole-claim anchor guard already
+    handled; the harder combined-single-claim variant that defeats it lives in
+    :func:`test_summarization_combined_source_metric_swap_dropped`. A subset test
+    ({120} ⊆ {120,20}) would wrongly pass it; the clause-level co-occurrence
+    requirement (the number must co-occur with its label in ONE clause of ONE
+    source claim) closes the hole."""
     payload = {
         "overview": "Overview.",
         "sections": [
@@ -355,6 +359,197 @@ def test_summarization_genuine_claim_survives_amid_metric_swap_risk(
     exec_summary = summarizer.build_executive_summary(_metric_swap_store())
     assert "Profit was 20 crore in FY23." in {c.text for c in exec_summary.cited_claims}
     assert not exec_summary.dropped_claims
+
+
+# ── Combined-single-claim metric swap (batch-H fix): whole-claim membership hole ─
+
+
+def _combined_metric_store() -> HierarchicalSummaryStore:
+    """A store whose one chapter carries a SINGLE claim bundling TWO metrics that
+    share a unit. Whole-claim set membership (the pre-batch-H guard) would pass a
+    profit⇄revenue swap because both '120' and 'profit' appear *somewhere* in the
+    one claim; only clause-level co-occurrence closes the hole."""
+    chapter = Summary(
+        summary_id="chap-fin",
+        doc_version="v1",
+        level=SummaryLevel.chapter,
+        node_id="node-fin",
+        title="Financial Information",
+        text="Revenue and profit for FY23.",
+        cited_claims=[
+            CitedClaim(
+                text="Revenue was 120 crore and profit was 20 crore in FY23.",
+                page=42,
+                section="Financials",
+            ),
+        ],
+        source_node_ids=["node-fin"],
+    )
+    store = HierarchicalSummaryStore(doc_version="v1")
+    store.summaries[chapter.node_id] = chapter
+    return store
+
+
+def test_summarization_combined_source_metric_swap_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CRITICAL (finding 1): source is ONE claim 'Revenue was 120 crore and profit
+    was 20 crore in FY23.'; composed 'Profit was 120 crore.' must be DROPPED — 120
+    is really revenue. Whole-claim membership ({120,20} ⊇ {120}, {profit} ⊆ anchors)
+    would KEEP it; clause-level co-occurrence (120 lives in the revenue clause, not
+    the profit clause) drops it."""
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Financials.",
+                "cited_claims": [
+                    {"text": "Profit was 120 crore.", "page": 42, "section": "Financials"},
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(_combined_metric_store())
+    kept = {c.text for c in exec_summary.cited_claims}
+    dropped = {c.text for c in exec_summary.dropped_claims}
+    assert "Profit was 120 crore." not in kept
+    assert "Profit was 120 crore." in dropped
+
+
+def test_summarization_combined_source_wrong_year_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CRITICAL (finding 1): source 'Revenue was 120 crore in FY22 and 150 crore in
+    FY23.'; composed 'Revenue was 120 crore in FY23.' must be DROPPED — 120 is the
+    FY22 figure. Same-clause co-occurrence WITH the named period blocks the
+    wrong-year attribution (120 co-occurs with FY22, not FY23)."""
+    store = HierarchicalSummaryStore(doc_version="v1")
+    store.summaries["node-fin"] = Summary(
+        summary_id="chap-fin",
+        doc_version="v1",
+        level=SummaryLevel.chapter,
+        node_id="node-fin",
+        title="Financial Information",
+        text="Revenue by year.",
+        cited_claims=[
+            CitedClaim(
+                text="Revenue was 120 crore in FY22 and 150 crore in FY23.",
+                page=42,
+                section="Financials",
+            ),
+        ],
+        source_node_ids=["node-fin"],
+    )
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Financials.",
+                "cited_claims": [
+                    {
+                        "text": "Revenue was 120 crore in FY23.",  # 120 is really FY22
+                        "page": 42,
+                        "section": "Financials",
+                    },
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(store)
+    kept = {c.text for c in exec_summary.cited_claims}
+    dropped = {c.text for c in exec_summary.dropped_claims}
+    assert "Revenue was 120 crore in FY23." not in kept
+    assert "Revenue was 120 crore in FY23." in dropped
+
+
+def test_summarization_combined_source_genuine_claim_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (finding 1): from the SAME combined single-claim source 'Revenue
+    was 120 crore and profit was 20 crore in FY23.', a genuinely-supported composed
+    claim 'Revenue was 120 crore in FY23.' SURVIVES — the number, its label, and the
+    period all co-occur in the revenue clause. The clause gate is not refusing
+    everything, only mis-attributions."""
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Financials.",
+                "cited_claims": [
+                    {
+                        "text": "Revenue was 120 crore in FY23.",
+                        "page": 42,
+                        "section": "Financials",
+                    },
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(_combined_metric_store())
+    assert "Revenue was 120 crore in FY23." in {c.text for c in exec_summary.cited_claims}
+    assert not exec_summary.dropped_claims
+
+
+def test_summarization_fiscal_year_digits_not_a_free_figure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MINOR (finding 3): a fabricated bare '23' must NOT get a free pass just
+    because the source claim mentions 'FY23'. The '23' of FY23 is a period token,
+    not an asserted figure, so 'Revenue was 23 crore in FY23.' has no clause where
+    the figure 23 co-occurs with its label and is DROPPED."""
+    store = HierarchicalSummaryStore(doc_version="v1")
+    store.summaries["node-fin"] = Summary(
+        summary_id="chap-fin",
+        doc_version="v1",
+        level=SummaryLevel.chapter,
+        node_id="node-fin",
+        title="Financial Information",
+        text="Revenue.",
+        cited_claims=[
+            CitedClaim(text="Revenue was 120 crore in FY23.", page=42, section="Financials"),
+        ],
+        source_node_ids=["node-fin"],
+    )
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Financials.",
+                "cited_claims": [
+                    {
+                        "text": "Revenue was 23 crore in FY23.",  # 23 is the FY, not a figure
+                        "page": 42,
+                        "section": "Financials",
+                    },
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(store)
+    kept = {c.text for c in exec_summary.cited_claims}
+    dropped = {c.text for c in exec_summary.dropped_claims}
+    assert "Revenue was 23 crore in FY23." not in kept
+    assert "Revenue was 23 crore in FY23." in dropped
+
+
+def test_summarization_numeric_tokens_ignore_fiscal_year() -> None:
+    """Direct (finding 3): FY tokens do not contribute digits to the literal set."""
+    from decimal import Decimal
+
+    assert summarizer._numeric_tokens("Revenue was 120 crore in FY23.") == {Decimal("120")}
+    assert summarizer._numeric_tokens("Growth in FY2023 versus FY22.") == set()
 
 
 # ── Numeric normalization: 120 == 120.0 (Decimal, not string) ─────────────────

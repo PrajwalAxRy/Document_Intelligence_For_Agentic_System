@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import json
 import re
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 from app.core.llm import complete
 from app.core.logging import get_logger
@@ -42,6 +42,7 @@ from app.models.summaries import (
     HierarchicalSummaryStore,
     Summary,
 )
+from app.reasoning.numeric_text import numeric_literals, strip_fiscal_years
 
 logger = get_logger(__name__)
 
@@ -172,20 +173,43 @@ def _numeric_tokens(text: str) -> set[Decimal]:
     ``"Revenue was 1,200.00 crore"`` → ``{Decimal("1200.00")}``. Compared as
     Decimals (not strings) so ``120`` equals ``120.0`` and the Indian grouping
     ``1,20,000`` equals ``120000`` — a faithful figure is never dropped over
-    formatting, while an altered figure still fails the fidelity gate.
+    formatting, while an altered figure still fails the fidelity gate. Fiscal-year
+    tokens (``FY23``) are stripped first so their digits are not read as figures
+    (finding 3): a stray ``23`` must never ride along on an ``FY23`` mention.
     """
-    tokens: set[Decimal] = set()
-    for m in _NUMBER_RE.finditer(text):
-        try:
-            tokens.add(Decimal(m.group().replace(",", "")))
-        except InvalidOperation:  # pragma: no cover - regex guarantees parseable
-            continue
-    return tokens
+    return numeric_literals(text)
+
+
+# Fiscal-period tokens the composed claim may name (``FY23``, ``FY 2023``,
+# ``F.Y. 22-23``). When a claim names a period, a supporting source CLAUSE must
+# name the SAME period — this blocks wrong-year attribution ("Revenue was 120
+# crore in FY23" where 120 is really the FY22 figure). Normalised to compact
+# uppercase (``fy23``) so ``FY 23`` and ``FY23`` compare equal.
+_FISCAL_YEAR_TOKEN_RE = re.compile(r"F\.?Y\.?\s*\d{2,4}(?:\s*[-/]\s*\d{2,4})?", re.IGNORECASE)
+
+# Clause boundaries inside a single source claim: sentence terminators and the
+# common list/coordination separators. We split a source claim into clauses so
+# that a number and the label it belongs to must co-occur in ONE clause, rather
+# than merely appearing somewhere in the whole (possibly multi-metric) claim.
+_CLAUSE_SPLIT_RE = re.compile(r"[.;,]|\band\b", re.IGNORECASE)
+
+
+def _fiscal_periods(text: str) -> set[str]:
+    """Normalised fiscal-period tokens a piece of text names (e.g. ``{"fy23"}``)."""
+    periods: set[str] = set()
+    for m in _FISCAL_YEAR_TOKEN_RE.finditer(text):
+        periods.add(re.sub(r"[.\s]", "", m.group()).lower())
+    return periods
 
 
 def _anchor_tokens(text: str) -> set[str]:
-    """The claim's key non-numeric words (subject/label), stopwords/numbers removed."""
-    words = _normalize(text).split()
+    """The claim's key non-numeric words (subject/label), stopwords/numbers removed.
+
+    Fiscal-year tokens are stripped first (finding 3) so ``fy23`` is never treated
+    as a subject/label anchor — periods are handled separately by
+    :func:`_fiscal_periods`.
+    """
+    words = strip_fiscal_years(_normalize(text)).split()
     anchors: set[str] = set()
     for w in words:
         stripped = w.strip("₹%.,()")
@@ -197,19 +221,69 @@ def _anchor_tokens(text: str) -> set[str]:
     return anchors
 
 
-def _numeric_fidelity_ok(claim: CitedClaim, src: CitedClaim) -> bool:
-    """Every numeric literal in the composed claim must appear in the source claim.
+def _clauses(text: str) -> list[str]:
+    """Segment a source claim into clauses on sentence/coordination boundaries.
 
-    Fail-closed on figures: if the composed claim introduces or alters a number
-    that the supporting source claim does not contain, the match is rejected. A
-    claim with no numbers is unaffected by this gate. Decimal comparison means
-    ``120`` matches ``120.0`` — faithful restatements are not penalised.
+    ``"Revenue was 120 crore and profit was 20 crore"`` →
+    ``["Revenue was 120 crore ", " profit was 20 crore"]`` so a composed claim's
+    number must co-occur with its label inside a SINGLE clause, not merely inside
+    the whole multi-metric source claim.
+    """
+    parts = [c.strip() for c in _CLAUSE_SPLIT_RE.split(text)]
+    return [c for c in parts if c]
+
+
+def _numbers_co_occur_in_a_clause(claim: CitedClaim, src: CitedClaim) -> bool:
+    """Each composed number must co-occur with its label (+period) in ONE clause.
+
+    This is the core of the metric-swap fix (finding 1). It is NOT enough for the
+    composed claim's number to appear *somewhere* in the source claim and its label
+    to appear *somewhere else* — a single source claim that bundles two metrics
+    sharing a unit ("Revenue was 120 crore and profit was 20 crore") would let a
+    swap ("Profit was 120 crore") slip through under whole-claim set membership.
+
+    Instead we segment the source claim into clauses and require, for EVERY numeric
+    literal the composed claim asserts, a SINGLE source clause that contains BOTH:
+
+    - that exact number (Decimal-equality, fiscal-years stripped), AND
+    - all of the composed claim's non-numeric anchor tokens (subject/label), AND
+    - if the composed claim names a fiscal period, that same period.
+
+    Fail-closed: if any composed number cannot find such a clause, the source claim
+    does not support it. Examples that now DROP:
+      * source "Revenue was 120 crore and profit was 20 crore" ⊬ "Profit was 120
+        crore" (120 lives in the *revenue* clause, not the profit clause);
+      * source "Revenue was 120 crore in FY22 and 150 crore in FY23" ⊬ "Revenue was
+        120 crore in FY23" (120 lives in the FY22 clause — wrong-year attribution).
     """
     claim_nums = _numeric_tokens(claim.text)
-    if not claim_nums:
-        return True
-    src_nums = _numeric_tokens(src.text)
-    return claim_nums <= src_nums
+    claim_anchors = _anchor_tokens(claim.text)
+    claim_periods = _fiscal_periods(claim.text)
+
+    clauses = _clauses(src.text)
+    for number in claim_nums:
+        matched = False
+        for clause in clauses:
+            if number not in _numeric_tokens(clause):
+                continue
+            if not claim_anchors <= _anchor_tokens(clause):
+                continue
+            # Period discipline (blocks wrong-year attribution) without over-
+            # rejecting a period shared at the tail of a multi-metric claim: the
+            # clause carrying the number must not name a DIFFERENT period from the
+            # one the composed claim asserts. A clause that names no period (the
+            # period sits elsewhere in the source claim) does not conflict; a clause
+            # that names a competing period (120 in the "FY22" clause vs a composed
+            # "FY23") does and is rejected.
+            if claim_periods:
+                clause_periods = _fiscal_periods(clause)
+                if clause_periods and not (claim_periods & clause_periods):
+                    continue
+            matched = True
+            break
+        if not matched:
+            return False
+    return True
 
 
 def _supported_by_pool(claim: CitedClaim, pool: list[CitedClaim]) -> bool:
@@ -221,23 +295,24 @@ def _supported_by_pool(claim: CitedClaim, pool: list[CitedClaim]) -> bool:
 
     - **lexical alignment** — an exact match, a containment relationship, or strong
       token overlap; AND
-    - for a claim that carries numbers, that same source claim must contain EVERY
-      numeric literal the composed claim asserts (:func:`_numeric_fidelity_ok`) AND
-      its key non-numeric ANCHOR tokens (subject/label) must also align.
+    - for a claim that carries numbers, that same source claim must show every
+      composed number co-occurring with the composed claim's label(s) and fiscal
+      period inside ONE clause (:func:`_numbers_co_occur_in_a_clause`).
 
-    The anchor requirement is what closes the metric-swap hole: "profit was 120
-    crore" must NOT be accepted against "revenue 120, profit 20" merely because the
-    number 120 appears *somewhere* in a number-rich pool. The number and the label
-    it is attached to must co-occur in one and the same source claim. Anything else
-    is treated as an unsupported (possibly fabricated) claim and dropped — mirroring
-    the grounding layer's discipline of never keeping a claim we cannot trace.
+    The clause-level requirement is what closes the metric-swap hole: "profit was
+    120 crore" must NOT be accepted against a single source claim "revenue was 120
+    crore and profit was 20 crore" merely because the number 120 and the word
+    "profit" both appear *somewhere* in it. The number and the label it is attached
+    to must co-occur in one and the same CLAUSE — not merely across the whole
+    (possibly multi-metric) source claim. Anything else is treated as an
+    unsupported (possibly fabricated) claim and dropped — mirroring the grounding
+    layer's discipline of never keeping a claim we cannot trace.
     """
     claim_norm = _normalize(claim.text)
     if not claim_norm:
         return False
     claim_tokens = set(claim_norm.split())
     claim_has_numbers = bool(_numeric_tokens(claim.text))
-    claim_anchors = _anchor_tokens(claim.text)
     for src in pool:
         src_norm = _normalize(src.text)
         if not src_norm:
@@ -250,13 +325,11 @@ def _supported_by_pool(claim: CitedClaim, pool: list[CitedClaim]) -> bool:
             lexically_matches = overlap >= 0.6
         if not lexically_matches:
             continue
-        # Figures must match exactly against THIS source claim.
-        if not _numeric_fidelity_ok(claim, src):
-            continue
-        # For a numeric claim, the label the number is attached to must co-occur in
-        # the same source claim — not merely somewhere in a number-rich pool. This
-        # blocks a metric swap (profit⇄revenue) that shares a figure by coincidence.
-        if claim_has_numbers and claim_anchors and not claim_anchors <= _anchor_tokens(src.text):
+        # For a numeric claim, each number must co-occur with its label (and period)
+        # inside a single clause of THIS source claim — not merely somewhere in a
+        # number-rich pool. This blocks a metric swap (profit⇄revenue) and a
+        # wrong-year attribution that share a figure by coincidence.
+        if claim_has_numbers and not _numbers_co_occur_in_a_clause(claim, src):
             continue
         return True
     return False

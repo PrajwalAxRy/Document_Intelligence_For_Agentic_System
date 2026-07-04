@@ -42,7 +42,7 @@ abstaining), surfaced on the :class:`GroundedAnswer`.
 from __future__ import annotations
 
 import re
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 from app.core.llm import complete
 from app.core.logging import get_logger
@@ -58,6 +58,7 @@ from app.models.grounding import (
 )
 from app.models.numeric import CalcResult
 from app.models.retrieval import SearchResult
+from app.reasoning.numeric_text import numeric_literals
 
 logger = get_logger(__name__)
 
@@ -136,19 +137,16 @@ def _citation_from_result(result: SearchResult) -> Citation:
 
 # ── Calculation source class (numeric fidelity) ──────────────────────────────
 
-# Numeric literals in a claim (thousands separators stripped on compare).
-_NUMBER_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
-
 
 def _numeric_tokens(text: str) -> set[Decimal]:
-    """Extract the set of numeric literals in ``text`` as Decimals for comparison."""
-    tokens: set[Decimal] = set()
-    for m in _NUMBER_RE.finditer(text):
-        try:
-            tokens.add(Decimal(m.group().replace(",", "")))
-        except InvalidOperation:  # pragma: no cover - regex guarantees parseable
-            continue
-    return tokens
+    """Extract the set of numeric literals in ``text`` as Decimals for comparison.
+
+    Delegates to the shared :func:`app.reasoning.numeric_text.numeric_literals`,
+    which strips fiscal-year tokens (``FY23``) before extraction (finding 3) so a
+    spurious ``23`` never rides along on an ``FY23`` mention, and normalises Western
+    (``1,200``) and Indian (``1,20,000``) grouping to a comparable Decimal.
+    """
+    return numeric_literals(text)
 
 
 def _calc_index(calc: CalcResult, calc_results: list[CalcResult]) -> int | None:
@@ -213,28 +211,34 @@ def _referenced_calcs(markers: list[str], calc_results: list[CalcResult]) -> lis
 def _numbers_all_accounted(
     claim_text: str,
     *,
-    span_supported: bool,
+    span_text: str,
     referenced_calcs: list[CalcResult],
 ) -> bool:
-    """Every numeric literal in the claim must be span-supported OR calc-backed.
+    """Every numeric literal in the claim must be present in the span OR calc-backed.
 
-    Fail-closed numeric fidelity: a numeric claim is only admissible via a
-    calculation when NO number rides along unaccounted. Concretely, each numeric
-    literal in the claim must either be entailed by the cited span (``span_supported``
-    — the entailment judge vouched for the prose, which covers its numbers) or be
-    the exact ``value`` of one of the calcs the claim explicitly references
-    (Decimal-equality). A claim that mixes a genuine calc figure with a fabricated
-    figure the span does not state fails here and is dropped.
+    Fail-closed numeric fidelity that does NOT trust the entailment judge on
+    figures (finding 2 — the weakest-link fix). Regardless of whether the judge
+    said the prose is supported, each numeric literal in the claim must be
+    *deterministically* accounted for by one of:
+
+    - appearing verbatim in the cited span text (Decimal-equality, fiscal-years
+      stripped — consistent with the summarizer), OR
+    - being the exact ``value`` of one of the calcs the claim explicitly references
+      (Decimal-equality).
+
+    A lenient judge that says YES to "Revenue was 999 crore [chunk-1]" against a
+    span stating 100 crore no longer admits the fabricated ``999``: ``999`` is
+    neither in the span nor calc-backed, so this returns ``False`` and the claim is
+    dropped. A claim with no numbers is not the caller's concern here (the caller
+    only invokes this for numeric claims).
     """
     claim_nums = _numeric_tokens(claim_text)
     if not claim_nums:
-        return False  # calc admission is only for claims that assert a number
-    if span_supported:
-        # The entailment judge affirmed the prose (and thus its figures); the
-        # referenced calc only needs to attest the deterministic operation.
-        return True
+        return True  # nothing numeric to account for
+    span_nums = _numeric_tokens(span_text)
     calc_values = {c.value for c in referenced_calcs}
-    return claim_nums <= calc_values
+    accounted = span_nums | calc_values
+    return claim_nums <= accounted
 
 
 def _calc_matches_claim(claim_text: str, referenced_calcs: list[CalcResult]) -> list[CalcResult]:
@@ -390,8 +394,14 @@ def ground_answer(
     2. the referenced calc's ``value`` equals the claim's asserted number
        (Decimal-equality); and
     3. **every** numeric literal in the claim is accounted for — each is either
-       span-supported (the entailment judge vouched for the prose) or is the exact
+       present verbatim in the cited span text (Decimal-equality) or is the exact
        value of a referenced calc. No unaccounted/fabricated number may ride along.
+
+    The judge is never trusted on figures (the weakest link): the numeric gate in
+    (3) is applied **regardless of the support-check verdict**. Even when the judge
+    says YES, a claim whose asserted number is neither in the cited span nor
+    calc-backed is dropped — a lenient judge cannot admit "Revenue was 999 crore"
+    against a span stating 100 crore.
 
     Otherwise the numeric claim is dropped (fail-closed). There is no "any value
     matches any calc" pooling: a value collision alone never admits a claim, a
@@ -439,15 +449,24 @@ def ground_answer(
         referenced = _referenced_calcs(claim.citations, calcs)
         matched_calcs = _calc_matches_claim(claim.text, referenced)
 
+        # Deterministic numeric gate — applied REGARDLESS of the judge's verdict
+        # (finding 2). The entailment judge is the weakest link on numbers, so we
+        # never let a YES vouch for a figure the cited span does not actually state:
+        # every numeric literal in the claim must appear verbatim in the span
+        # (Decimal-equality) OR be the exact value of a referenced calc. A claim
+        # whose asserted number is neither in the span nor calc-backed is dropped
+        # even when the judge said YES.
+        numbers_accounted = _numbers_all_accounted(
+            claim.text, span_text=evidence, referenced_calcs=matched_calcs
+        )
+
         # Numeric-fidelity path: admit a numeric claim the span does not entail ONLY
         # if it explicitly references a value-matching calc AND every numeric literal
-        # in it is accounted for (span-supported or backed by a referenced calc). A
-        # fabricated number riding along, or a value collision without a reference,
-        # fails here and the claim is dropped.
+        # in it is accounted for (present in the span or backed by a referenced
+        # calc). A fabricated number riding along, or a value collision without a
+        # reference, fails here and the claim is dropped.
         if not supported:
-            if matched_calcs and _numbers_all_accounted(
-                claim.text, span_supported=False, referenced_calcs=matched_calcs
-            ):
+            if matched_calcs and numbers_accounted:
                 grounded.append(
                     GroundedClaim(
                         text=claim.text,
@@ -469,9 +488,25 @@ def ground_answer(
             )
             continue
 
-        # Supported by the span; if it also references a value-matching computed
-        # value, attach the calculation provenance so the figure is auditable back
-        # to the calculator (the span already vouches for its numbers).
+        # Judge said YES — but a span-supported claim is only kept if its figures
+        # also survive the deterministic numeric gate above. This stops a lenient
+        # judge from admitting a fabricated number the cited span never states.
+        if not numbers_accounted:
+            dropped.append(
+                DroppedClaim(
+                    text=claim.text,
+                    verdict=SupportVerdict.unsupported,
+                    reason=(
+                        "Claim asserts a number that is neither present in the cited "
+                        "span nor backed by a referenced calculation."
+                    ),
+                )
+            )
+            continue
+
+        # Supported by the span AND its figures are accounted for; if it also
+        # references a value-matching computed value, attach the calculation
+        # provenance so the figure is auditable back to the calculator.
         claim_citations = [
             *citations,
             *(_calc_citation(c, _calc_index(c, calcs)) for c in matched_calcs),
