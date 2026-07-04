@@ -1,6 +1,55 @@
 # User Action Items
 
-Things you need to do before the next phase can start. Check off each item when done.
+Things you need to do. Check off each item when done.
+
+---
+
+## ✅ Phases 4–7 are COMPLETE — here is what needs ACTION FROM YOU
+
+All milestones 4.1 → 7.5 are implemented, committed, and CI-green (backend + frontend
+jobs + a hermetic eval regression gate). The system is fully runnable **hermetically**
+(no keys → graceful degradation). To run it for real and sign it off for production, do
+the following. See `quick_guide.md` (repo root) for exact run commands and the full
+feature-flag table.
+
+### A. API keys / accounts / env vars to provide (`document-intelligence/.env`)
+
+Copy `document-intelligence/.env.example` → `.env` and fill in. Only `ANTHROPIC_API_KEY`
+is required to boot; the rest unlock specific features (absent = that feature degrades).
+
+- [ ] **`ANTHROPIC_API_KEY`** — *required.* App boot + numeric/grounding/summarizer LLM calls, agent, judge panel.
+- [ ] **`OPENAI_API_KEY`** — dense embeddings (`text-embedding-3-large`) and/or `LLM_PROVIDER=openai`. Without it, retrieval runs **BM25-only** (dense degrades silently but is flagged `retrieval_degraded`).
+- [ ] **`COHERE_API_KEY`** — cross-encoder reranker (Cohere Rerank 3.5). Without it, `RERANKER_ENABLED` is effectively a no-op.
+- [ ] **`VOYAGEAI_API_KEY`** — *optional.* Only if you run the finance-tuned embedding challenger (`EMBEDDING_PROVIDER=voyageai`) or the embedding bake-off.
+- [ ] **`MISTRAL_API_KEY`** — for the live-OCR parser **once its adapter is built** (deferred; see §D). Not needed for the offline HTML/text parser that ships today.
+- [ ] **Web-search provider** — *no key today.* Web search is a **distinct, non-overriding source class**; it ships with a `null` provider (`WEB_SEARCH_ENABLED=false`, `WEB_SEARCH_PROVIDER=null`). To enable it you must (1) add a real provider adapter (there is a `WebSearchProvider` seam in `backend/app/reasoning/tools.py`), (2) supply that provider's key, (3) set `WEB_SEARCH_ENABLED=true` + `WEB_SEARCH_PROVIDER=<name>`. Until an adapter exists, enabling it fails fast by design. **This is a piece I could not complete for you — it needs your choice of provider + account.**
+- [ ] **`POSTGRES_DSN`** / **`QDRANT_API_KEY`** — only if you point at a real Postgres / hosted Qdrant (see §B).
+- [ ] **Set `ENVIRONMENT=production`** for any non-local deployment (this makes `AUTH_ENABLED=false` and `AUTH_DEV_BYPASS=true` fail at startup — a safety guard for the confidential corpus).
+
+### B. Infrastructure to stand up
+
+- [ ] **Docker running** (`docker info`). Full stack: `docker-compose -f infra/docker-compose.yml up --build` (backend :8000, frontend :5173, Qdrant :6333, Postgres :5432). Prod hardening overlay: add `-f infra/docker-compose.prod.yml`.
+- [ ] **Qdrant** — required for dense/hybrid retrieval and the `scripts/seed.py` index step. Health: `:6333/readyz`.
+- [ ] **Postgres** — running via compose. **Note:** the document/conversation/audit/review/golden stores currently ship with **in-memory defaults** behind swappable interfaces; there are **no Alembic migrations yet**. Persisting across restarts requires implementing the Postgres-backed store adapters (documented swap points). **This is deferred infra I could not complete without your DB + a decision to build it.**
+- [ ] **Observability (optional)** — `docker-compose -f infra/docker-compose.yml --profile observability up -d` brings up Prometheus + Grafana; dashboards/alerts in `infra/observability/`. Set `GRAFANA_ADMIN_PASSWORD` (and `POSTGRES_PASSWORD`) for the prod overlay.
+- [ ] **Auth provider (production)** — AuthN ships as bearer-token with an **in-memory principal provider** (seeded dev users) behind a `PrincipalProvider` seam. For production, wire your real IdP/JWT and per-document scopes. **Deferred — needs your IdP.**
+
+### C. Manual sign-offs you must perform (I cannot do these for you)
+
+- [ ] **Sign off the golden set.** Review `eval/golden/seed_v0.2.json` (36 items grounded in `eval/sample_docs/tiger.txt`). Note: `tiger` is a tech blog used as scaffolding, **not a real RHP**, and the set is far below Draft2's ~246-items/slice target — grow + relabel against a real RHP before trusting slice-average generation metrics. The per-item numeric-fidelity gate does not depend on set size.
+- [ ] **Run the embedding bake-off & record the decision.** `python eval/embedding_bakeoff.py` (needs `OPENAI_API_KEY`, optionally `VOYAGEAI_API_KEY`); fill in `docs/embedding_selection.md`.
+- [ ] **Analyst faithfulness review (Part A summaries).** Generate an executive summary on a real doc and spot-review claims/citations. (M4.3/M5 deliverable; needs a human analyst.)
+- [ ] **Judge-panel human calibration.** `docs/judge_calibration.md` + `eval/judge/held_out.json` currently report numbers computed from **frozen fixture outputs** (agreement 0.80 / κ 0.60), not live Claude. Run the panel against a **human-labeled** held-out set and confirm alignment ≥ the documented 0.80 threshold before relying on it for high-stakes scoring.
+- [ ] **Red-team review.** Read `docs/redteam.md`; the automated suite passes, but review the threat catalog against your deployment and add cases as needed.
+- [ ] **Deploy + runbook dry-run.** Follow `docs/runbook.md` end-to-end (deploy from scratch, rollback, re-index, incident response) on your target environment and confirm each step; run `pytest -k e2e_smoke` post-deploy.
+- [ ] **Live generation-quality eval is NOT enforced in CI** (by design — needs a live key). Run `python eval/run_eval.py --pipeline agent` with real keys periodically and review per-slice faithfulness/citation numbers; wire it into a nightly job if you want it gated.
+
+### D. Things I could not complete, and why
+
+- **Live-OCR parsers (Mistral primary / Docling fallback) + parser bake-off (M1.2/1.3)** — blocked on `MISTRAL_API_KEY` and a labeled RHP page set. The offline HTML/text parser ships and passes the Parse-QA gate; `PRIMARY_PARSER=mistral` raises `ParserNotImplementedError` until the adapter is built. Default flips to `mistral` when it lands.
+- **Real web-search provider** — needs your provider choice + account (see §A).
+- **Postgres-backed stores + migrations, and a real auth IdP** — need your DB/IdP and a build decision (see §B). In-memory defaults keep everything hermetic and testable today.
+- **Docker `up` was not run in my environment** (no daemon here) — compose config validates; you must run it on a machine with Docker.
 
 ---
 
