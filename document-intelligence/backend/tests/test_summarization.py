@@ -558,6 +558,133 @@ def test_summarization_combined_source_genuine_claim_survives(
     assert not exec_summary.dropped_claims
 
 
+# ── Batch S: coordinated positional-list attribution ("A and B … X and Y respectively") ─
+
+
+def _positional_list_store(source_text: str) -> HierarchicalSummaryStore:
+    """A store whose one chapter carries a SINGLE coordinated-list source claim."""
+    store = HierarchicalSummaryStore(doc_version="v1")
+    store.summaries["node-fin"] = Summary(
+        summary_id="chap-fin",
+        doc_version="v1",
+        level=SummaryLevel.chapter,
+        node_id="node-fin",
+        title="Financial Information",
+        text="Financials.",
+        cited_claims=[CitedClaim(text=source_text, page=42, section="Financials")],
+        source_node_ids=["node-fin"],
+    )
+    return store
+
+
+def _one_claim_payload(text: str) -> dict[str, object]:
+    return {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Financial Information",
+                "text": "Financials.",
+                "cited_claims": [{"text": text, "page": 42, "section": "Financials"}],
+            },
+        ],
+    }
+
+
+def test_summarization_respectively_list_wrong_figure_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CRITICAL (batch S): source is ONE coordinated positional list 'Revenue and profit
+    before tax were 120 crore and 20 crore respectively.' (Revenue=120, PBT=20). The
+    naive clause split mis-bound 'profit before tax' to 120; positional alignment binds
+    it to 20, so the composed 'Profit before tax was 120 crore.' is DROPPED."""
+    store = _positional_list_store(
+        "Revenue and profit before tax were 120 crore and 20 crore respectively."
+    )
+    _mock_compose(monkeypatch, _one_claim_payload("Profit before tax was 120 crore."))
+
+    exec_summary = summarizer.build_executive_summary(store)
+    kept = {c.text for c in exec_summary.cited_claims}
+    dropped = {c.text for c in exec_summary.dropped_claims}
+    assert "Profit before tax was 120 crore." not in kept
+    assert "Profit before tax was 120 crore." in dropped
+
+
+def test_summarization_respectively_list_correct_positional_figure_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (batch S): from the SAME list source, the positionally-correct composed
+    claim 'Profit before tax was 20 crore.' SURVIVES — positional alignment binds 20 to
+    profit-before-tax."""
+    store = _positional_list_store(
+        "Revenue and profit before tax were 120 crore and 20 crore respectively."
+    )
+    _mock_compose(monkeypatch, _one_claim_payload("Profit before tax was 20 crore."))
+
+    exec_summary = summarizer.build_executive_summary(store)
+    assert "Profit before tax was 20 crore." in {c.text for c in exec_summary.cited_claims}
+    assert not exec_summary.dropped_claims
+
+
+def test_summarization_stood_at_list_wrong_figure_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CRITICAL (batch S): the comma 'stood at' list variant 'EBITDA and PAT stood at 500
+    crore, 300 crore.' (EBITDA=500, PAT=300). Composed 'PAT was 500 crore.' DROPS."""
+    store = _positional_list_store("EBITDA and PAT stood at 500 crore, 300 crore.")
+    _mock_compose(monkeypatch, _one_claim_payload("PAT was 500 crore."))
+
+    exec_summary = summarizer.build_executive_summary(store)
+    kept = {c.text for c in exec_summary.cited_claims}
+    dropped = {c.text for c in exec_summary.dropped_claims}
+    assert "PAT was 500 crore." not in kept
+    assert "PAT was 500 crore." in dropped
+
+
+def test_summarization_stood_at_list_correct_positional_figure_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (batch S): the positionally-correct 'PAT was 300 crore.' SURVIVES against
+    'EBITDA and PAT stood at 500 crore, 300 crore.'"""
+    store = _positional_list_store("EBITDA and PAT stood at 500 crore, 300 crore.")
+    _mock_compose(monkeypatch, _one_claim_payload("PAT was 300 crore."))
+
+    exec_summary = summarizer.build_executive_summary(store)
+    assert "PAT was 300 crore." in {c.text for c in exec_summary.cited_claims}
+    assert not exec_summary.dropped_claims
+
+
+def test_summarization_positional_list_shared_helper_directly() -> None:
+    """Direct (batch S): the SHARED clause helper aligns a coordinated list positionally
+    and fails closed on a mis-attribution, while the distributed pairing is untouched.
+
+    Asserts the one shared :func:`app.reasoning.numeric_text.numbers_co_occur_in_a_clause`
+    so grounding and the summarizer cannot diverge."""
+    from app.reasoning.numeric_text import numbers_co_occur_in_a_clause as f
+
+    ev = "Revenue and profit before tax were 120 crore and 20 crore respectively"
+    assert f("Profit before tax was 120 crore", ev) is False  # wrong figure → drop
+    assert f("Profit before tax was 20 crore", ev) is True  # positional-correct
+    assert f("Revenue was 120 crore", ev) is True
+
+    ev2 = "EBITDA and PAT stood at 500 crore, 300 crore"
+    assert f("PAT was 500 crore", ev2) is False
+    assert f("PAT was 300 crore", ev2) is True
+
+    # Regression: distributed pairing is NOT a positional list — faithful survives,
+    # same-clause swap still drops; single-label multi-period still period-disciplined.
+    dist = "Revenue was 120 crore and profit was 20 crore"
+    assert f("Revenue was 120 crore", dist) is True
+    assert f("Profit was 120 crore", dist) is False
+    assert (
+        f("Revenue was 120 crore in FY23", "Revenue was 120 crore in FY22 and 150 crore in FY23")
+        is False
+    )
+    assert (
+        f("Revenue was 120 crore in FY23", "Revenue was 120 crore in FY23 and 100 crore in FY22")
+        is True
+    )
+
+
 def test_summarization_fiscal_year_digits_not_a_free_figure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -893,6 +893,100 @@ def test_grounding_faithful_single_metric_single_period_survives(
     assert ga.claims[0].verdict == SupportVerdict.supported
 
 
+# ── Batch S: coordinated positional-list attribution ("A and B … X and Y respectively") ─
+
+
+def test_grounding_respectively_list_wrong_figure_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CRITICAL (batch S): a lenient judge YES and the claim's figure (120) DOES appear
+    in the span, but the span is a coordinated positional list ("Revenue and profit
+    before tax were 120 crore and 20 crore respectively") where 120 is bound to REVENUE
+    and 20 to profit-before-tax. Naive clause splitting mis-bound "profit before tax" to
+    120; positional alignment binds it to 20, so the wrong claim "Profit before tax was
+    120 crore" DROPS."""
+    _mock_complete(monkeypatch, "YES\n0.9")
+    results = [
+        _result(
+            "chunk-1",
+            "Revenue and profit before tax were 120 crore and 20 crore respectively.",
+        )
+    ]
+    ga = grounding.ground_answer("Profit before tax was 120 crore. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+def test_grounding_respectively_list_correct_positional_figure_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (batch S): the POSITIONALLY-correct claim against the same list ("Profit
+    before tax was 20 crore") SURVIVES — positional alignment binds 20 to profit-before-
+    tax, so the faithful figure is kept (the gate drops only mis-attributed figures)."""
+    _mock_complete(monkeypatch, "YES\n0.9")
+    results = [
+        _result(
+            "chunk-1",
+            "Revenue and profit before tax were 120 crore and 20 crore respectively.",
+        )
+    ]
+    ga = grounding.ground_answer("Profit before tax was 20 crore. [chunk-1]", results)
+
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+    assert ga.claims[0].verdict == SupportVerdict.supported
+
+
+def test_grounding_stood_at_list_wrong_figure_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CRITICAL (batch S): the comma-separated "stood at" list variant ("EBITDA and PAT
+    stood at 500 crore, 300 crore") — 500 is EBITDA, 300 is PAT. The claim "PAT was 500
+    crore" binds PAT to the wrong position, so it DROPS."""
+    _mock_complete(monkeypatch, "YES\n0.9")
+    results = [_result("chunk-1", "EBITDA and PAT stood at 500 crore, 300 crore.")]
+    ga = grounding.ground_answer("PAT was 500 crore. [chunk-1]", results)
+
+    assert ga.abstained is True
+    assert not ga.claims
+    assert ga.dropped_claims[0].verdict == SupportVerdict.unsupported
+
+
+def test_grounding_stood_at_list_correct_positional_figure_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (batch S): the positionally-correct "PAT was 300 crore" SURVIVES against
+    the same "EBITDA and PAT stood at 500 crore, 300 crore" list."""
+    _mock_complete(monkeypatch, "YES\n0.9")
+    results = [_result("chunk-1", "EBITDA and PAT stood at 500 crore, 300 crore.")]
+    ga = grounding.ground_answer("PAT was 300 crore. [chunk-1]", results)
+
+    assert ga.abstained is False
+    assert len(ga.claims) == 1
+    assert ga.claims[0].verdict == SupportVerdict.supported
+
+
+def test_grounding_distributed_pairing_still_survives_after_batch_s(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression guard (batch S): the ordinary distributed pairing ("Revenue was 120
+    crore and profit was 20 crore" — each conjunct carries its own label AND figure) is
+    NOT a positional list; the faithful "Revenue was 120 crore" still SURVIVES and the
+    same-clause metric swap "Profit was 120 crore" still DROPS."""
+    _mock_complete(monkeypatch, "YES\n0.9")
+    results = [_result("chunk-1", "Revenue was 120 crore and profit was 20 crore.")]
+
+    survives = grounding.ground_answer("Revenue was 120 crore. [chunk-1]", results)
+    assert survives.abstained is False
+    assert len(survives.claims) == 1
+
+    swap = grounding.ground_answer("Profit was 120 crore. [chunk-1]", results)
+    assert swap.abstained is True
+    assert not swap.claims
+
+
 # ── Batch R finding 2: calc scale-fidelity (bare calc must not back a scaled claim) ─
 
 

@@ -347,6 +347,29 @@ _STOPWORDS: frozenset[str] = frozenset(
     }
 )
 
+# Filler words that appear in coordinated-list constructions but carry no metric
+# identity and must NOT be treated as a label-group when aligning a label-list to a
+# figure-list (batch S). "respectively" is the canonical marker of a positional list
+# ("A and B were X and Y respectively"); the linking verbs "stood"/"were"/"amounted"/
+# "totalled"/"reached" introduce the figure block. They are stripped from a clause's
+# anchor set ONLY for the positional-list detector below (the general anchor gate keeps
+# them out already via stopwords or treats them as harmless extra anchors on both sides).
+_LIST_FILLER: frozenset[str] = frozenset(
+    {
+        "respectively",
+        "stood",
+        "amounted",
+        "totalled",
+        "totaled",
+        "reached",
+        "came",
+        "rose",
+        "grew",
+        "declined",
+        "fell",
+    }
+)
+
 # A fiscal-period token a claim/clause may name — ``FY23``, ``FY 2023``,
 # ``F.Y. 22-23`` — used for period discipline. A calendar year is handled separately
 # (see :func:`fiscal_periods`) so a bare ``2023`` and an ``FY23`` are treated as the
@@ -492,6 +515,118 @@ def clauses(text: str) -> list[str]:
     return [c for c in parts if c]
 
 
+def _list_label_group(clause_text: str) -> frozenset[str]:
+    """A clause's metric-label anchors with coordinated-list filler words removed.
+
+    Used only by the positional-list detector: it drops linking verbs / ``respectively``
+    so a conjunct like ``"20 crore respectively"`` reads as figure-ONLY (no real label)
+    and ``"PAT stood at 500 crore"`` reads as label ``{"pat"}``. The general anchor gate
+    is left untouched.
+    """
+    return frozenset(t for t in anchor_tokens(clause_text) if t not in _LIST_FILLER)
+
+
+class _PositionalList(NamedTuple):
+    """A detected coordinated ``A and B … X and Y`` construction, positionally paired.
+
+    ``label_groups`` is the ordered list of metric-label anchor sets (one per conjunct);
+    ``figures`` is the ordered list of typed figures. When the construction is a genuine
+    positional list they have EQUAL length and ``label_groups[i]`` binds to ``figures[i]``.
+    """
+
+    label_groups: list[frozenset[str]]
+    figures: list[TypedFigure]
+
+
+def _detect_positional_list(evidence_text: str) -> _PositionalList | None:
+    """Detect a coordinated ``A and B … X and Y (respectively)`` list in the evidence.
+
+    Returns a :class:`_PositionalList` giving the ordered label-groups and the ordered
+    figures ONLY when the construction is an unambiguous positional list — i.e. the
+    labels are coordinated SEPARATELY from their figures (batch S). Returns ``None`` for
+    the ordinary distributed pairing (``"Revenue was 120 crore and profit was 20 crore"``
+    — each conjunct carries its own label AND its own figure) so that case keeps using the
+    plain clause gate unchanged.
+
+    The distinguishing signals of a separated positional list:
+
+    * a clause that is **label-only** (real label anchors, no figure) — the label block
+      of ``"Revenue and profit before tax were 120 crore and 20 crore respectively"`` and
+      ``"EBITDA and PAT stood at 500 crore, 300 crore"``; AND
+    * **≥2 distinct label-groups** and **≥2 figures** overall (a single repeated label
+      across periods — ``"Revenue was 120 crore in FY23 and 100 crore in FY22"`` — is NOT
+      a multi-label list; the period axis disambiguates it, so it is left to the clause
+      gate).
+
+    When detected, label-groups are the per-clause label sets in surface order (filler
+    words dropped) and figures are the per-clause figures flattened in surface order. If
+    the two lists do not have equal length the construction cannot be positionally
+    aligned; the caller treats that as ambiguous and fails closed.
+    """
+    segs = clauses(evidence_text)
+    label_groups: list[frozenset[str]] = []
+    figures: list[TypedFigure] = []
+    saw_label_only = False
+    for seg in segs:
+        seg_labels = _list_label_group(seg)
+        # Preserve surface order of a clause's figures for positional pairing.
+        seg_figs = [
+            fig
+            for m in _TYPED_NUMBER_RE.findall(strip_fiscal_years(seg))
+            if (fig := _classify_typed(m)) is not None
+        ]
+        if seg_labels and not seg_figs:
+            saw_label_only = True
+        if seg_labels:
+            label_groups.append(seg_labels)
+        figures.extend(seg_figs)
+
+    if not saw_label_only:
+        return None  # ordinary distributed pairing — clause gate handles it
+    if len(label_groups) < 2 or len(figures) < 2:
+        return None  # not a multi-label coordinated list
+    return _PositionalList(label_groups=label_groups, figures=figures)
+
+
+def _positional_binding_ok(
+    claim_figs: set[TypedFigure],
+    claim_anchors: set[str],
+    plist: _PositionalList,
+) -> bool:
+    """Whether the claim's figures bind to the RIGHT labels under positional alignment.
+
+    Given a detected coordinated list whose label-groups align positionally to figures,
+    a claim figure is accepted only if there is a position ``i`` where ``figures[i]``
+    equals that figure AND the claim's label anchors are a subset of ``label_groups[i]``
+    (the claim names the label positionally bound to that figure). Fail-closed:
+
+    * if the label and figure lists cannot be aligned 1:1 (unequal length) the
+      construction is ambiguous → drop;
+    * a claim whose figure sits at a position bound to a DIFFERENT label ("Profit was
+      120 crore" where 120 is bound to "revenue") finds no satisfying position → drop;
+    * the positionally-correct claim ("Profit before tax was 20 crore") matches the
+      position where the figure and its own label coincide → accepted.
+
+    A claim with no label anchors cannot be uniquely bound in a multi-label list, so it
+    is dropped (fail-closed) rather than allowed to float onto any figure.
+    """
+    groups = plist.label_groups
+    figures = plist.figures
+    if len(groups) != len(figures):
+        return False  # cannot align 1:1 → ambiguous, fail closed
+    if not claim_anchors:
+        return False  # no label to bind in a multi-label list → fail closed
+    for figure in claim_figs:
+        bound = False
+        for grp, fig in zip(groups, figures, strict=True):
+            if fig == figure and claim_anchors <= grp:
+                bound = True
+                break
+        if not bound:
+            return False
+    return True
+
+
 def numbers_co_occur_in_a_clause(claim_text: str, evidence_text: str) -> bool:
     """Every figure the claim asserts co-occurs with its label (+period) in ONE clause.
 
@@ -513,12 +648,35 @@ def numbers_co_occur_in_a_clause(claim_text: str, evidence_text: str) -> bool:
         crore" (120 lives in the *revenue* clause, not the profit clause);
       * evidence "Revenue was 120 crore in FY22 and 150 crore in FY23" ⊬ "Revenue was
         120 crore in FY23" (120 lives in the FY22 clause — wrong-year attribution).
+
+    Coordinated positional lists (batch S)
+    --------------------------------------
+    A ``"A and B … X and Y respectively"`` / ``"A and B stood at X, Y"`` construction
+    coordinates the labels SEPARATELY from their figures, so naive clause splitting
+    produces a fragment ("profit before tax were 120 crore") that binds a label to the
+    WRONG figure. When such a construction is detected (:func:`_detect_positional_list`)
+    the label-list is aligned POSITIONALLY to the figure-list and a claim's figure is
+    accepted only if its label matches the label-group positionally bound to that figure.
+    If the construction cannot be unambiguously aligned, or the claim's label matches the
+    WRONG position, the claim is dropped (fail-closed) — faithfulness over coverage. The
+    ordinary distributed pairing ("Revenue was 120 crore and profit was 20 crore") and a
+    single-label multi-period list ("… 120 crore in FY23 and 100 crore in FY22") are NOT
+    treated as positional lists and keep the plain clause gate.
     """
     claim_figs = typed_numeric_literals(claim_text)
     if not claim_figs:
         return True  # no figure to attribute; caller handles worded/other gates
     claim_anchors = anchor_tokens(claim_text)
     claim_periods = fiscal_periods(claim_text)
+
+    # Coordinated positional list (batch S): when the evidence separates the label list
+    # from the figure list ("A and B were X and Y respectively"), the plain clause gate
+    # mis-binds a label to the wrong figure. The positional alignment IS the correct
+    # attribution here, so it wholly REPLACES the clause loop for such evidence: accept
+    # only if every claim figure binds to its positionally-correct label; else drop.
+    plist = _detect_positional_list(evidence_text)
+    if plist is not None:
+        return _positional_binding_ok(claim_figs, claim_anchors, plist)
 
     segs = clauses(evidence_text)
     for figure in claim_figs:
