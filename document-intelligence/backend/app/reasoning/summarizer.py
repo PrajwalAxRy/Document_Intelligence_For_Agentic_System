@@ -9,10 +9,16 @@ Design contract (Draft2 §8b + Stage 9)
 - **Faithfulness over informativeness.** The composition prompt forbids new
   facts and prefers an explicit "omitted for space" over loose paraphrase. We do
   NOT trust the LLM to be faithful — after composition every emitted claim is run
-  through a deterministic *provenance* check and an optional *support* check
+  through a deterministic *provenance* check and a two-stage *support* check
   against the pool of claims that already exist in the underlying section/chapter
-  summaries. A claim that cannot be traced back to that pool is **dropped**, never
-  kept: fabrication is strictly worse than omission for a financial audience.
+  summaries: (1) a cheap deterministic lexical+numeric prefilter finds the source
+  claims that could back it, then (2) an LLM *entailment* backstop
+  (:func:`app.reasoning.grounding.support_check`, the same fail-closed judge chat
+  grounding uses) must confirm one of those sources actually entails the composed
+  claim. The prefilter is polarity/antonym-blind (token overlap cannot see a
+  negation flip); the entailment backstop closes that fabrication class. A claim
+  that cannot be traced back to that pool AND entailed is **dropped**, never kept:
+  fabrication is strictly worse than omission for a financial audience.
 - **Every substantive claim carries a citation** (``page``/``section`` via
   :class:`~app.models.summaries.CitedClaim`). A claim with no resolvable citation
   is dropped.
@@ -42,6 +48,7 @@ from app.models.summaries import (
     HierarchicalSummaryStore,
     Summary,
 )
+from app.reasoning.grounding import support_check
 from app.reasoning.numeric_text import (
     numeric_literals,
     strip_fiscal_years,
@@ -319,12 +326,11 @@ def _numbers_co_occur_in_a_clause(claim: CitedClaim, src: CitedClaim) -> bool:
     return True
 
 
-def _supported_by_pool(claim: CitedClaim, pool: list[CitedClaim]) -> bool:
-    """Faithfulness check: is this claim traceable to an underlying summary claim?
+def _prefilter_matching_sources(claim: CitedClaim, pool: list[CitedClaim]) -> list[CitedClaim]:
+    """The deterministic-prefilter survivors: source claims that traceably back ``claim``.
 
-    Deterministic and fail-closed. A composed claim is accepted only if some
-    SINGLE underlying (section/chapter) claim aligns with it on BOTH content and
-    figures:
+    Deterministic and fail-closed. A source claim qualifies only if it aligns with the
+    composed claim on BOTH content and figures:
 
     - **lexical alignment** — an exact match, a containment relationship, or strong
       token overlap; AND
@@ -337,15 +343,19 @@ def _supported_by_pool(claim: CitedClaim, pool: list[CitedClaim]) -> bool:
     crore and profit was 20 crore" merely because the number 120 and the word
     "profit" both appear *somewhere* in it. The number and the label it is attached
     to must co-occur in one and the same CLAUSE — not merely across the whole
-    (possibly multi-metric) source claim. Anything else is treated as an
-    unsupported (possibly fabricated) claim and dropped — mirroring the grounding
-    layer's discipline of never keeping a claim we cannot trace.
+    (possibly multi-metric) source claim.
+
+    This is the CHEAP GATE. It is polarity/antonym-blind (token overlap cannot see a
+    negation flip), so its survivors are handed to the LLM entailment backstop in
+    :func:`_supported_by_pool` before a composed claim is ever kept — mirroring the
+    chat grounding layer's discipline of never keeping a claim we cannot trace.
     """
     claim_norm = _normalize(claim.text)
     if not claim_norm:
-        return False
+        return []
     claim_tokens = set(claim_norm.split())
     claim_has_numbers = bool(_numeric_tokens(claim.text))
+    matches: list[CitedClaim] = []
     for src in pool:
         src_norm = _normalize(src.text)
         if not src_norm:
@@ -364,7 +374,41 @@ def _supported_by_pool(claim: CitedClaim, pool: list[CitedClaim]) -> bool:
         # wrong-year attribution that share a figure by coincidence.
         if claim_has_numbers and not _numbers_co_occur_in_a_clause(claim, src):
             continue
-        return True
+        matches.append(src)
+    return matches
+
+
+def _supported_by_pool(claim: CitedClaim, pool: list[CitedClaim]) -> bool:
+    """Faithfulness check: is this claim traceable to AND entailed by a source claim?
+
+    Two-stage, fail-closed — exactly the discipline of the chat grounding layer:
+
+    1. **Deterministic prefilter (cheap gate first).**
+       :func:`_prefilter_matching_sources` finds the source claims that lexically and
+       numerically align with the composed claim. This is a fast, LLM-free filter.
+
+    2. **Entailment backstop (LLM only on survivors).**
+       The prefilter is polarity/antonym-BLIND: token overlap alone ACCEPTS a negation
+       flip ("The company is NOT profitable and expanding rapidly" against a source "The
+       company is profitable and expanding rapidly") or an antonym swap ("Promoter
+       holding will INCREASE after the offer" against "…will DECREASE…"), because every
+       other token matches. That is an un-guarded fabrication class. So a composed claim
+       is kept ONLY if some prefiltered source claim also ENTAILS it under
+       :func:`app.reasoning.grounding.support_check` — the same fail-closed LLM entailment
+       used in chat grounding. A claim that passes the prefilter but fails entailment
+       against every candidate is DROPPED (fabrication is strictly worse than omission).
+
+    Fail-closed: no prefilter survivors → unsupported; survivors but none entail →
+    unsupported. The LLM is invoked at most once per surviving candidate, so the cheap
+    deterministic gate keeps the entailment cost bounded to genuinely plausible reuses.
+    """
+    candidates = _prefilter_matching_sources(claim, pool)
+    if not candidates:
+        return False
+    for src in candidates:
+        supported, _confidence = support_check(claim.text, src.text)
+        if supported:
+            return True
     return False
 
 

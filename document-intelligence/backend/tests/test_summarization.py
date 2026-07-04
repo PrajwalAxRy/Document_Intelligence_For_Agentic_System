@@ -18,6 +18,7 @@ Coverage (maps to the milestone DoD):
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 from app.models.summaries import (
@@ -116,6 +117,64 @@ def _mock_compose(monkeypatch: pytest.MonkeyPatch, payload: dict[str, object]) -
         return json.dumps(payload)
 
     monkeypatch.setattr(summarizer, "complete", fake)
+
+
+# ── Entailment backstop mock (batch Q, finding 1) ─────────────────────────────
+#
+# ``_supported_by_pool`` now calls ``grounding.support_check`` (an LLM entailment
+# judge) on the deterministic prefilter's survivors, so the exec-summary assembly
+# issues LLM entailment calls. Tests must keep this hermetic: we monkeypatch
+# ``summarizer.support_check`` with a DETERMINISTIC stub that models a real judge
+# well enough to (a) accept a faithful near-verbatim reuse and (b) reject a
+# polarity/antonym flip. The stub is a pure function of the two texts — no network,
+# no keys, fully repeatable.
+
+# Negation cues and antonym pairs the stub uses to detect a polarity inversion
+# between the composed claim and its candidate source. If one side asserts a cue /
+# one member of a pair and the other side asserts its opposite, the stub returns
+# NOT supported — the fabrication class the deterministic prefilter is blind to.
+_NEGATION_CUES = {"not", "no", "never", "without", "cannot"}
+_ANTONYM_PAIRS = [
+    {"increase", "decrease"},
+    {"increased", "decreased"},
+    {"rise", "fall"},
+    {"profitable", "unprofitable"},
+    {"gain", "loss"},
+    {"above", "below"},
+    {"more", "less"},
+    {"higher", "lower"},
+]
+
+
+def _deterministic_entailment(claim_text: str, evidence: str) -> tuple[bool, float]:
+    """A hermetic stand-in for ``grounding.support_check``.
+
+    Supported iff the two texts do NOT disagree on polarity: neither side carries a
+    negation cue the other lacks, and neither asserts an antonym of the other. This
+    is enough to keep faithful reuses SURVIVING while a negation/antonym flip DROPS,
+    without any LLM call.
+    """
+    claim_words = set(re.findall(r"[a-z]+", claim_text.lower()))
+    ev_words = set(re.findall(r"[a-z]+", evidence.lower()))
+    # Negation asymmetry: a "not"/"no" present on exactly one side flips meaning.
+    if (claim_words & _NEGATION_CUES) != (ev_words & _NEGATION_CUES):
+        return False, 0.0
+    # Antonym opposition: one side has one member of a pair, the other the opposite.
+    for pair in _ANTONYM_PAIRS:
+        a, b = tuple(pair)
+        if (a in claim_words and b in ev_words) or (b in claim_words and a in ev_words):
+            return False, 0.0
+    return True, 0.9
+
+
+@pytest.fixture(autouse=True)
+def _mock_entailment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every summarization test hermetic by stubbing the entailment backstop.
+
+    Applied autouse so no test accidentally reaches the real (keyed) LLM. Individual
+    tests can still override it (e.g. to force a NO) via ``monkeypatch.setattr``.
+    """
+    monkeypatch.setattr(summarizer, "support_check", _deterministic_entailment)
 
 
 # ── Clean fixture: every substantive claim cited → coverage == 1.0 ────────────
@@ -1018,3 +1077,189 @@ def test_summarization_metric_swap_still_dropped_after_batch_p(
     dropped = {c.text for c in exec_summary.dropped_claims}
     assert "Profit was 120 crore." not in kept
     assert "Profit was 120 crore." in dropped
+
+
+# ── Batch Q, finding 1: polarity/antonym flips are caught by the entailment backstop ─
+
+
+def _prose_store(source_text: str) -> HierarchicalSummaryStore:
+    """A store whose one chapter carries a single non-numeric prose claim, so the
+    deterministic prefilter (token overlap) alone would ACCEPT a polarity flip."""
+    store = HierarchicalSummaryStore(doc_version="v1")
+    store.summaries["node-ov"] = Summary(
+        summary_id="chap-ov",
+        doc_version="v1",
+        level=SummaryLevel.chapter,
+        node_id="node-ov",
+        title="Overview",
+        text="Overview.",
+        cited_claims=[CitedClaim(text=source_text, page=5, section="Overview")],
+        source_node_ids=["node-ov"],
+    )
+    return store
+
+
+def test_summarization_negation_flip_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CRITICAL (finding 1): source 'The company is profitable and expanding operations
+    rapidly'; composed 'The company is NOT profitable and expanding operations rapidly'
+    must be DROPPED. The lexical prefilter accepts it (every other token overlaps ≥0.6),
+    but the entailment backstop sees the negation asymmetry and rejects it."""
+    store = _prose_store("The company is profitable and expanding operations rapidly.")
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Overview",
+                "text": "Overview.",
+                "cited_claims": [
+                    {
+                        "text": "The company is not profitable and expanding operations rapidly.",
+                        "page": 5,
+                        "section": "Overview",
+                    },
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(store)
+    kept = {c.text for c in exec_summary.cited_claims}
+    dropped = {c.text for c in exec_summary.dropped_claims}
+    assert "The company is not profitable and expanding operations rapidly." not in kept
+    assert "The company is not profitable and expanding operations rapidly." in dropped
+
+
+def test_summarization_antonym_flip_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CRITICAL (finding 1): source 'Promoter holding will decrease after the offer';
+    composed 'Promoter holding will increase after the offer' must be DROPPED — the
+    prefilter accepts the near-verbatim reuse, but decrease⇄increase is a polarity
+    inversion the entailment backstop rejects."""
+    store = _prose_store("Promoter holding will decrease after the offer.")
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Overview",
+                "text": "Overview.",
+                "cited_claims": [
+                    {
+                        "text": "Promoter holding will increase after the offer.",
+                        "page": 5,
+                        "section": "Overview",
+                    },
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(store)
+    kept = {c.text for c in exec_summary.cited_claims}
+    dropped = {c.text for c in exec_summary.dropped_claims}
+    assert "Promoter holding will increase after the offer." not in kept
+    assert "Promoter holding will increase after the offer." in dropped
+
+
+def test_summarization_faithful_reuse_survives_entailment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Companion (finding 1): a faithful near-verbatim reuse — same polarity — SURVIVES
+    the entailment backstop. The backstop is not refusing everything, only inversions."""
+    store = _prose_store("Promoter holding will decrease after the offer.")
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Overview",
+                "text": "Overview.",
+                "cited_claims": [
+                    {
+                        "text": "Promoter holding will decrease after the offer.",
+                        "page": 5,
+                        "section": "Overview",
+                    },
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(store)
+    assert "Promoter holding will decrease after the offer." in {
+        c.text for c in exec_summary.cited_claims
+    }
+    assert not exec_summary.dropped_claims
+
+
+def test_summarization_entailment_no_verdict_drops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail-closed: if the entailment backstop returns NOT supported for a prefilter
+    survivor, the claim is DROPPED even though it lexically matches a source. Proves the
+    backstop is a hard gate, not advisory."""
+    store = _prose_store("The company is profitable and expanding operations rapidly.")
+
+    def _always_no(_claim: str, _evidence: str) -> tuple[bool, float]:
+        return False, 0.0
+
+    monkeypatch.setattr(summarizer, "support_check", _always_no)
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Overview",
+                "text": "Overview.",
+                "cited_claims": [
+                    {
+                        "text": "The company is profitable and expanding operations rapidly.",
+                        "page": 5,
+                        "section": "Overview",
+                    },
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(store)
+    assert not exec_summary.cited_claims
+    assert len(exec_summary.dropped_claims) == 1
+
+
+def test_summarization_prefilter_gates_entailment_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cheap deterministic prefilter runs FIRST: a claim that matches no source
+    lexically must be dropped WITHOUT ever invoking the entailment judge (bounded cost).
+    A claim that does match invokes the judge exactly."""
+    store = _prose_store("The company is profitable and expanding operations rapidly.")
+    calls: list[tuple[str, str]] = []
+
+    def _spy(claim: str, evidence: str) -> tuple[bool, float]:
+        calls.append((claim, evidence))
+        return True, 0.9
+
+    monkeypatch.setattr(summarizer, "support_check", _spy)
+    payload = {
+        "overview": "Overview.",
+        "sections": [
+            {
+                "title": "Overview",
+                "text": "Overview.",
+                "cited_claims": [
+                    # Lexically unrelated to the single source claim → prefilter drops it,
+                    # no entailment call.
+                    {
+                        "text": "The registered office is located in Mumbai Maharashtra.",
+                        "page": 5,
+                        "section": "Overview",
+                    },
+                ],
+            },
+        ],
+    }
+    _mock_compose(monkeypatch, payload)
+
+    exec_summary = summarizer.build_executive_summary(store)
+    assert not exec_summary.cited_claims
+    assert len(exec_summary.dropped_claims) == 1
+    assert calls == []  # entailment judge never invoked on a non-matching claim

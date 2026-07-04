@@ -374,6 +374,13 @@ def split_unit_surface(literal: str) -> tuple[str, str, str]:
     return currency, core, unit
 
 
+# Window (chars after a figure) in which a SPELLED-OUT scale word ("120 crore",
+# "120 lakh") is bound to that figure. Small so a scale word far downstream is not
+# spuriously attached to an earlier bare number. Mirrors the runtime scale window in
+# :mod:`app.reasoning.grounding` so the eval and runtime scale-binding agree.
+_SURFACE_SCALE_WINDOW = 12
+
+
 def numeric_string_literals(text: str | None) -> set[str]:
     """Normalised surface-form numeric literals (e.g. ``{"54", "40%", "768d", "$0.01"}``).
 
@@ -383,13 +390,36 @@ def numeric_string_literals(text: str | None) -> set[str]:
     Fiscal-years are NOT stripped here (the eval side historically did not) — the caller
     provides answer/context text directly. Shares :data:`_TYPED_NUMBER_RE` with the
     runtime typed extractor so the two number systems cannot diverge.
+
+    Spaced spelled scale words (finding, batch Q)
+    ---------------------------------------------
+    A bare match like ``"120"`` from ``"120 crore"`` used to drop the scale entirely,
+    so the two-way generation gate treated ``120 crore`` ≡ ``120 lakh`` (a 100x
+    magnitude error). When a figure carries NO attached unit but a spelled scale word
+    immediately follows it (within :data:`_SURFACE_SCALE_WINDOW` chars), the canonical
+    scale — resolved by :func:`app.reasoning.units.parse_scale` (the same helper the
+    runtime grounding path uses) — is appended to the normalised figure so the scale
+    stays part of the claim. ``120 crore`` → ``"120crore"`` and ``120 lakh`` →
+    ``"120lakh"`` no longer reconcile, while ``120 crore`` still matches ``120 crore``.
+    Attached suffixes (``120cr``, ``40%``) are untouched — those already carry a unit.
     """
     if not text:
         return set()
+    from app.reasoning.units import parse_scale
+
     out: set[str] = set()
-    for m in _TYPED_NUMBER_RE.findall(text):
-        currency, core, unit = split_unit_surface(m)
+    for m in _TYPED_NUMBER_RE.finditer(text):
+        currency, core, unit = split_unit_surface(m.group())
         if not core or core in {"-", "."}:
             continue
+        if not unit:
+            # No attached unit: a spelled scale word immediately following the figure
+            # ("120 crore") qualifies THIS figure. Canonicalise it (crore/Cr → "crore")
+            # so the scale stays part of the normalised token and a crore↔lakh mismatch
+            # fails the gate instead of collapsing to a bare equality.
+            window = text[m.end() : m.end() + _SURFACE_SCALE_WINDOW]
+            scale = parse_scale(window)
+            if scale is not None:
+                unit = scale.value
         out.add(currency + core + unit)
     return out

@@ -88,6 +88,80 @@ def test_embed_retry_raises_after_max_retries() -> None:
         _embed_with_retry(["hello"], model=None)
 
 
+# ── Embedding-cache provider awareness (batch Q, finding 2) ────────────────────
+
+
+def test_embed_cache_key_follows_active_provider() -> None:
+    """CRITICAL (finding 2): the per-text embedding cache key must follow the ACTIVE
+    embedding provider, not a hardcoded OpenAI model id. Indexing under
+    ``embedding_provider=voyageai`` then re-embedding the SAME text under
+    ``embedding_provider=openai`` (the bake-off swap) must MISS the cache — otherwise a
+    VoyageAI vector is served back as an OpenAI vector, silently poisoning the index.
+    We share ONE cache across both providers and assert the second provider recomputes.
+    """
+    from app.core.cache import InMemoryCache, set_cache
+    from app.core.config import EmbeddingProvider, Settings
+
+    def _cfg(provider: EmbeddingProvider) -> Settings:
+        return Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            ANTHROPIC_API_KEY="test",  # type: ignore[call-arg]
+            embedding_provider=provider,
+            cache_enabled=True,
+            cache_backend="memory",
+        )
+
+    shared = InMemoryCache()
+    set_cache(shared)
+    try:
+        seen_models: list[str | None] = []
+
+        def _fake_embed(batch: list[str], **kwargs: object) -> list[list[float]]:
+            seen_models.append(kwargs.get("model"))  # type: ignore[arg-type]
+            return [[1.0]] * len(batch)
+
+        with patch("app.indexing.pipeline.embed", side_effect=_fake_embed):
+            embed_texts(["revenue was 120 crore"], settings=_cfg(EmbeddingProvider.voyageai))
+            # Same text, provider swapped → DISTINCT key → cache miss → recompute.
+            embed_texts(["revenue was 120 crore"], settings=_cfg(EmbeddingProvider.openai))
+
+        # Two genuine computes: the provider swap did not serve a cross-provider hit.
+        assert len(seen_models) == 2
+    finally:
+        set_cache(None)
+
+
+def test_embed_cache_key_same_provider_hits() -> None:
+    """Companion (finding 2): the SAME provider + SAME text must HIT the cache (one
+    compute), proving the provider-aware key still caches within a provider."""
+    from app.core.cache import InMemoryCache, set_cache
+    from app.core.config import EmbeddingProvider, Settings
+
+    cfg = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        ANTHROPIC_API_KEY="test",  # type: ignore[call-arg]
+        embedding_provider=EmbeddingProvider.voyageai,
+        cache_enabled=True,
+        cache_backend="memory",
+    )
+    shared = InMemoryCache()
+    set_cache(shared)
+    try:
+        computes = {"n": 0}
+
+        def _fake_embed(batch: list[str], **kwargs: object) -> list[list[float]]:
+            computes["n"] += 1
+            return [[1.0]] * len(batch)
+
+        with patch("app.indexing.pipeline.embed", side_effect=_fake_embed):
+            embed_texts(["revenue was 120 crore"], settings=cfg)
+            embed_texts(["revenue was 120 crore"], settings=cfg)
+
+        assert computes["n"] == 1  # second call served from cache
+    finally:
+        set_cache(None)
+
+
 # ── Qdrant unit tests (mocked) ────────────────────────────────────────────────
 
 

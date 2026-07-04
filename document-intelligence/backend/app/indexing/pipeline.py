@@ -8,6 +8,7 @@ from app.core.cache_integration import cached_embed
 from app.core.config import Settings, get_settings
 from app.core.llm import Embedding, embed
 from app.core.logging import get_logger
+from app.core.versioning import _embedding_model
 from app.models.chunks import Chunk
 
 log = get_logger(__name__)
@@ -46,7 +47,13 @@ def embed_texts(
     ``cache_enabled`` is False.
     """
     cfg = settings or get_settings()
-    effective_model = model or cfg.openai_embedding_model
+    # The cache key must follow the ACTIVE embedding provider, not a hardcoded
+    # OpenAI id: keying every entry off ``openai_embedding_model`` regardless of
+    # ``embedding_provider`` lets a VoyageAI-indexed vector be served back as an
+    # OpenAI vector once the provider is swapped (the bake-off workflow), silently
+    # poisoning the index. Reuse the single provider-aware resolver that the version
+    # manifest also uses so cache + manifest agree on the active model id.
+    effective_model = model or _embedding_model(cfg)
 
     def _compute(missing: list[str]) -> list[Embedding]:
         # Only the cache misses reach the provider; still batched + retried.

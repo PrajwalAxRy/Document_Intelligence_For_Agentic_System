@@ -479,6 +479,43 @@ def test_fabricated_negative_figure_fails_two_way_gate() -> None:
     assert "-12%" in fabricated
 
 
+# ── Spaced spelled scale words (batch Q, finding 3) ────────────────────────────
+
+
+def test_spaced_scale_word_is_part_of_the_figure() -> None:
+    """CRITICAL (finding 3): the eval-side extractor USED to drop a spaced spelled scale
+    word — '120 crore' and '120 lakh' both normalised to {'120'}, so the two-way gate
+    treated them as identical (a 100x magnitude error). The spelled scale is now bound to
+    the figure via units.parse_scale, so the two are DISTINCT normalised literals."""
+    assert _numbers("revenue was 120 crore") == {"120crore"}
+    assert _numbers("revenue was 120 lakh") == {"120lakh"}
+    assert _numbers("120 crore") != _numbers("120 lakh")
+
+
+def test_spaced_scale_two_way_gate_catches_crore_vs_lakh() -> None:
+    """CRITICAL (finding 3): '120 crore' vs '120 lakh' now FAILS the two-way gate
+    (magnitude mismatch), while '120 crore' vs '120 crore' still PASSES."""
+    ok_mismatch, missing, fabricated = numeric_fidelity_two_way(
+        "Revenue was 120 crore.", "Revenue was 120 lakh."
+    )
+    assert not ok_mismatch
+    assert "120crore" in missing
+    assert "120lakh" in fabricated
+
+    ok_match, missing_ok, fab_ok = numeric_fidelity_two_way(
+        "Revenue was 120 crore.", "Revenue was 120 crore."
+    )
+    assert ok_match and not missing_ok and not fab_ok
+
+
+def test_attached_scale_suffix_still_works() -> None:
+    """Regression guard (finding 3): attached suffixes are untouched — '₹40cr' and '768d'
+    keep their surface unit, and a bare figure with no trailing scale word stays bare."""
+    assert _numbers("₹40cr on the balance sheet") == {"₹40cr"}
+    assert _numbers("the OpenAI model (768d)") == {"768d"}
+    assert _numbers("54 seats") == {"54"}  # no scale word following → bare, unchanged
+
+
 def test_faithful_negative_figure_passes_two_way_gate() -> None:
     """A faithful negative figure grounded in gold/context is allowed (not dropped
     over its sign)."""
