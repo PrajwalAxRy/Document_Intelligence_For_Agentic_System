@@ -88,7 +88,8 @@ class Settings(BaseSettings):
     cohere_rerank_model: str = "rerank-english-v3.0"
     reranker_enabled: bool = True
     # Selects the reranker implementation by name (swappable seam, parity with
-    # primary_parser / web_search_provider). Default "cohere" = Cohere Rerank 3.5.
+    # primary_parser / web_search_provider). Default "cohere" = Cohere Rerank
+    # (model id ``rerank-english-v3.0``, set via ``cohere_rerank_model`` above).
     # An unknown/unimplemented name is refused loudly by resolve_reranker_by_name
     # rather than silently falling back, so a misconfiguration is caught.
     reranker_provider: str = "cohere"

@@ -1,4 +1,5 @@
-"""Cross-encoder reranker — Cohere Rerank 3.5 behind a swappable interface (Milestone 3.4).
+"""Cross-encoder reranker — Cohere Rerank (config-driven model, default
+``rerank-english-v3.0``) behind a swappable interface (Milestone 3.4).
 
 The Reranker protocol defines the interface; CohereReranker is the default implementation.
 Swapping to a different reranker is a single-line config change — any callable that
@@ -36,7 +37,8 @@ class Reranker(Protocol):
 
 
 class CohereReranker:
-    """Cohere Rerank 3.5 adapter (default, swappable via Reranker protocol)."""
+    """Cohere Rerank adapter (default model ``rerank-english-v3.0``, config-driven
+    via ``cohere_rerank_model``; swappable via the Reranker protocol)."""
 
     def __init__(self, settings: Settings | None = None) -> None:
         self._cfg = settings or get_settings()
@@ -89,7 +91,7 @@ def resolve_reranker_by_name(name: str, settings: Settings | None = None) -> Rer
     """Resolve a reranker implementation by config name (swappable seam).
 
     Parity with the parser / web-provider seams: the implementation is selected
-    by ``reranker_provider`` name. "cohere" returns the Cohere Rerank 3.5 adapter;
+    by ``reranker_provider`` name. "cohere" returns the Cohere Rerank adapter;
     an unknown/unimplemented name is refused loudly (rather than silently falling
     back to a default) so a misconfiguration surfaces at wiring time.
     """
