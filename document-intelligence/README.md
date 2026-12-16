@@ -162,6 +162,23 @@ document-intelligence/
 
 ---
 
+## Documentation
+
+**New to the codebase (or to RAG)? Start with the beginner learning suite** — a guided,
+interconnected walkthrough from first principles to the hot functions. Index:
+[`docs/00_README.md`](docs/00_README.md).
+
+1. [Conceptual Foundations & RAG Theory](docs/01_CONCEPTUAL_FOUNDATIONS_AND_RAG_THEORY.md) — RAG, parsing/GIGO, Mistral OCR deep dive, glossary
+2. [Design Choices & Alternatives](docs/02_THEORY_DESIGN_CHOICES_AND_ALTERNATIVES.md) — why this way; parser/retrieval trade-offs
+3. [Repository Architecture & Data Flow](docs/03_REPOSITORY_ARCHITECTURE_AND_DATA_FLOW.md) — layered pipeline + Mermaid data-flow diagram
+4. [File-by-File Explorer](docs/04_FILE_BY_FILE_EXPLORER.md) — every file's job and dependencies
+5. [Hot Functions & Code Deep Dive](docs/05_HOT_FUNCTIONS_AND_CODE_DEEP_DIVE.md) — the ~13 core functions, line by line
+6. [Onboarding, Debugging & Hands-On](docs/06_ONBOARDING_DEBUGGING_AND_HANDS_ON_GUIDE.md) — setup, breakpoints, exercises
+
+> Note: **Mistral OCR / PDF ingestion is designed but deferred** — the shipping parser is
+> HTML/text. The suite flags `[SHIPS TODAY]` vs `[DESIGNED / DEFERRED]` throughout. See
+> [doc 01's reality check](docs/01_CONCEPTUAL_FOUNDATIONS_AND_RAG_THEORY.md#️-important-reality-check-before-you-begin).
+
 ## Architecture
 
 See `docs/` for detailed architecture decisions:
