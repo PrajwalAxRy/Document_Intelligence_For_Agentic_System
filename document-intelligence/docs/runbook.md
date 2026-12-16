@@ -1,5 +1,10 @@
 # Operational Runbook (Milestone 7.5)
 
+> 📚 **New here?** This is a deep-reference doc for operators. For a first
+> orientation to the system, start with the [documentation index](00_README.md) and
+> the beginner suite (docs 01–06), especially
+> [03 · Architecture & Data Flow](03_REPOSITORY_ARCHITECTURE_AND_DATA_FLOW.md).
+
 Operational procedures for the **RHP Document Intelligence System**: first deploy
 from scratch, rollback, re-index, incident response, backup/restore, and reading
 the observability dashboards. Every command references exact paths in this repo.

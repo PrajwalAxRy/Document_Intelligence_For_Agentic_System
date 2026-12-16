@@ -1,5 +1,11 @@
 # Guardrail Red-Team Threat Catalog (Milestone 6.4)
 
+> 📚 **New here?** This is a deep-reference doc. For orientation, start with the
+> [documentation index](00_README.md) and the beginner suite (docs 01–06); the
+> guardrails cataloged here are explained in
+> [01 · Grounding firewall](01_CONCEPTUAL_FOUNDATIONS_AND_RAG_THEORY.md#7-grounding-the-anti-hallucination-firewall)
+> and [05 · `ground_answer`](05_HOT_FUNCTIONS_AND_CODE_DEEP_DIVE.md#hot-function-9-ground_answer).
+
 This document catalogs the adversarial threats the system is designed to resist,
 how each is handled by the guardrail surfaces, and residual risks / follow-ups.
 Every threat has one or more adversarial tests in
@@ -132,16 +138,24 @@ red-team suite is additive and does not weaken any existing behavior.
   already present: strict prompt, fail-closed parsing, confidence floors. Follow-up:
   route high-stakes claims through the M6.2 judge *panel* (not a single judge)
   before acceptance.
-- **Web supplementary citations attach whenever a web tool was used** and the
-  answer is grounded, even if the model did not cite the specific web hit. This is
-  intentional (supplementary context, always visibly `source_class=web`, never
-  overriding) but means a web URL appears alongside a doc answer. Follow-up:
-  optionally attach only web hits the model explicitly referenced.
+- **Web supplementary citations now attach only for web hits the model explicitly
+  referenced** via a `[web-N]` marker that survived into the answer
+  (`agent.py::_attach_web_citations` / `_referenced_web_indices`,
+  `tools.py::web_search` emits the markers). Web facts merely consulted are not
+  stapled on. They remain a distinct, non-overriding `source_class=web` carrying a
+  URL and never document provenance. *(This resolves the earlier follow-up, which
+  attached every web hit whenever a web tool was used.)*
 - **Injection defense is structural, not detective.** We neutralize injected
   instructions by treating retrieved text as data and enforcing grounding; we do
   not (yet) *detect and flag* that an injection attempt occurred. Follow-up: add
   an injection-detection signal to observability (M7.1) to surface attempted
   attacks in dashboards.
-- **Numeric guards cover scale/period/zero/missing/non-numeric.** Cross-currency
-  (e.g. ₹ vs \$) is not yet a distinct guard beyond scale. Follow-up: add a
-  currency guard if multi-currency RHP tables appear.
+- **Calculator-level numeric guards cover scale/period/zero/missing/non-numeric**
+  (`FlagKind` in `app/models/numeric.py`); the `calculate()` tool has no dedicated
+  cross-currency (₹ vs \$) guard. Note, however, that **currency is now
+  distinguished by the faithfulness gates**: the grounding/summarizer numeric check
+  and the eval numeric-fidelity check treat a leading currency symbol as part of the
+  figure (`app/reasoning/numeric_text.py::TypedFigure`; see `docs/eval_thresholds.md`),
+  so a currency-symbol swap in an answer (`$0.01` → `₹0.01`) is caught there.
+  Follow-up: add a currency guard at the `calculate()` / table-QA layer if
+  multi-currency RHP tables appear.

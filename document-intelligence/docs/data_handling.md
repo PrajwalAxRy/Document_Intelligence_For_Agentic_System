@@ -1,5 +1,10 @@
 # Data Handling & Confidentiality Policy (Milestone 7.3)
 
+> 📚 **New here?** This is a deep-reference doc. For orientation, start with the
+> [documentation index](00_README.md) and the beginner suite (docs 01–06) — in
+> particular [01 · Conceptual Foundations](01_CONCEPTUAL_FOUNDATIONS_AND_RAG_THEORY.md)
+> and [02 · Design Choices](02_THEORY_DESIGN_CHOICES_AND_ALTERNATIVES.md).
+
 Red Herring Prospectuses (RHPs) processed before listing are **CONFIDENTIAL,
 material non-public information (MNPI)**. This document states, per external
 service, exactly what data leaves the system, the confidentiality posture, and
@@ -31,11 +36,18 @@ It is the companion to the code in `backend/app/api/security.py` (authN/Z),
 |---|---|---|---|
 | **Mistral OCR** (`mistral-ocr-4-0`) | Primary parsing of the RHP | The **raw document bytes/pages** (the full confidential document) | Highest-exposure hop: the entire RHP is transmitted. Requires a data-processing agreement with a no-training / no-retention clause; use a region/tenant approved for MNPI. This is the single largest egress and must be governed contractually. |
 | **OpenAI Embeddings** (`text-embedding-3-large`) | Vectorize chunks for dense retrieval | **Chunk text** (excerpts of document content), never the full doc in one call | Confidential content leaves in chunk-sized pieces. Requires no-training/no-retention terms. Vectors are stored locally (Qdrant); embeddings are not reversible to exact text but are derived from it — treat as confidential. |
-| **Cohere Rerank** (`rerank-3.5`) | Re-score candidate chunks for a query | The **query** + **candidate chunk texts** | Confidential content (candidate passages) and the analyst's question leave the system. Requires no-training/no-retention terms. |
+| **Cohere Rerank** (default `rerank-english-v3.0`, config-driven via `cohere_rerank_model`) | Re-score candidate chunks for a query | The **query** + **candidate chunk texts** | Confidential content (candidate passages) and the analyst's question leave the system. Requires no-training/no-retention terms. |
 | **Anthropic Claude** (Opus/Sonnet) | Reasoning, summarization, grounding support-check, judge panel | The **question**, **retrieved chunk excerpts**, prior conversation turns, and (for summaries) section text | Confidential content leaves as prompt context. Requires no-training/no-retention terms (Anthropic commercial default is no-training). Only reached via the provider-agnostic LLM wrapper. |
 | **Web-search provider** (default `null`, off) | Supplementary external context for chat | The **outbound search query** only — derived from the analyst's question | **OFF by default** (`web_search_enabled=False`). When enabled, the query text (which may paraphrase the analyst's intent) leaves the system to a third party. Never send document text to web search. Results are a distinct `source_class=web` and cannot ground or override a document answer. |
 
 Notes:
+- **Mistral OCR is the *designed* primary parser, not yet wired.** Today the
+  shipping parser is the offline HTML/text parser (`app/ingestion/parser.py`); the
+  `mistral` / `docling` selections raise `ParserNotImplementedError` until their
+  adapters land. So the "full document → OCR provider" egress described above is the
+  **intended** posture to govern *before* enabling Mistral OCR — it does not occur on
+  the current offline path. See
+  [01 · reality check](01_CONCEPTUAL_FOUNDATIONS_AND_RAG_THEORY.md#️-important-reality-check-before-you-begin).
 - Every service above sits behind a **swappable interface** (parser, embeddings,
   reranker, LLM, web provider), so a self-hosted / VPC-private alternative can be
   substituted without touching call sites — the documented path to zero external

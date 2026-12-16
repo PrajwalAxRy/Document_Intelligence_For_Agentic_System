@@ -1,5 +1,12 @@
 # Eval Metric Thresholds (Milestone 6.1)
 
+> 📚 **New here?** This is a deep-reference doc. For orientation, start with the
+> [documentation index](00_README.md) and the beginner suite (docs 01–06); the eval
+> harness is introduced in
+> [03 · CI & the eval gate](03_REPOSITORY_ARCHITECTURE_AND_DATA_FLOW.md#9-ci--the-eval-gate-how-quality-is-defended)
+> and exercised in
+> [06 · Exercise 2](06_ONBOARDING_DEBUGGING_AND_HANDS_ON_GUIDE.md#exercise-2-break-retrieval-on-purpose-and-watch-the-metrics-move).
+
 These are the **per-slice target thresholds** for the golden-set eval harness
 (`eval/run_eval.py --full`). They define what "good enough" means for each
 question category and become the **CI regression gate** in Milestone 6.3: a run

@@ -1,5 +1,9 @@
 # LLM-as-Judge Panel & Calibration (Milestone 6.2)
 
+> 📚 **New here?** This is a deep-reference doc. For orientation, start with the
+> [documentation index](00_README.md) and the beginner suite (docs 01–06). The judge
+> panel is mapped in [04 · reasoning layer](04_FILE_BY_FILE_EXPLORER.md#-backendappreasoning--compose-grounded-answers).
+
 LLM judges are useful but must not be over-trusted. Zero-shot LLM judges detect
 hallucination only modestly (balanced accuracy <78% on hard benchmarks such as
 FaithBench), and a single judge exhibits self-preference bias. Following FACTS
